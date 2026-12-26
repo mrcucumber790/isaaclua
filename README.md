@@ -175,11 +175,17 @@ account; English or Russian):
 - **Bug report:** a crash, an error, or a mod that does not work.
 - **Feedback or idea:** a mod that works well, a question, a wish.
 
-For a bug, the form asks for your mod list and these files:
+A bug report needs the isaaclua version, your mod list, the steps that lead to the problem, and:
 
-- `errors.log` from a JKSV backup of the game's save;
-- the newest crash report from `sd:/atmosphere/crash_reports/`;
-- a screenshot or video of the problem.
+| Problem | What to attach |
+|---|---|
+| The game crashes | The newest `.log` from `sd:/atmosphere/crash_reports/`, and `errors.log` |
+| An error, or a mod works wrongly | `errors.log`, and a screenshot or video |
+| It is slow | A screenshot with `perf = 1` set in `isaaclua.ini` |
+| `get_assets` fails | Its whole output |
+
+`errors.log` is in the game's save: close the game, back up the save with JKSV and take `isaaclua/errors.log` from the
+backup. Do this before you start the game again, because every launch rewrites the file.
 
 ## Building
 

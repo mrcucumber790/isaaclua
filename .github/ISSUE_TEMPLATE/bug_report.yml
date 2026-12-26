@@ -6,8 +6,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Спасибо! Чем больше файлов приложишь, тем быстрее найдётся причина. Файлы можно перетащить прямо в поля ниже (zip тоже можно).
-        Thanks! Attach as many of the files below as you can; drag them into the fields (zip is fine). English is fine too.
+        **Что приложить / What to attach**
+        - **Вылет / A crash:** отчёт о вылете и errors.log / the crash report and errors.log
+        - **Ошибка или мод работает не так / An error or a wrong mod:** errors.log и снимок экрана / errors.log and a screenshot
+        - **Тормозит / It is slow:** снимок со строкой `perf = 1` / a screenshot with the `perf = 1` line
+        - **Не собирается Repentance+ / get_assets fails:** весь вывод скрипта / the script's whole output
+
+        Где лежит каждый файл, написано у полей ниже. Файлы перетаскивай прямо в поля, zip тоже можно. Всё, что приложишь, увидят все.
+        Each field below says where its file is. Drag files into the fields (zip is fine). Everything you attach is public.
   - type: input
     id: version
     attributes:
@@ -30,9 +36,9 @@ body:
   - type: input
     id: system
     attributes:
-      label: Прошивка Switch и Atmosphere / Switch firmware and Atmosphere
-      description: В доке или в руках? Есть ли разгон (sys-clk, Horizon OC) / Docked or handheld? Any overclock (sys-clk, Horizon OC)?
-      placeholder: "FW 19.0.1, Atmosphere 1.8.0, handheld, no overclock"
+      label: Прошивка, Atmosphere и версия игры / Firmware, Atmosphere and game version
+      description: Версия игры видна в меню HOME (+ на иконке игры). В доке или в руках? Есть ли разгон (sys-clk, Horizon OC)? / The game version is in the HOME menu (+ on the game's icon). Docked or handheld? Any overclock?
+      placeholder: "FW 19.0.1, Atmosphere 1.8.0, game version ..., handheld, no overclock"
     validations:
       required: true
   - type: dropdown
@@ -50,15 +56,26 @@ body:
         - Другое / Something else
     validations:
       required: true
+  - type: dropdown
+    id: often
+    attributes:
+      label: Как часто / How often
+      options:
+        - Каждый раз, шаги ниже / Every time, with the steps below
+        - Иногда / Sometimes
+        - Было один раз / It happened once
+    validations:
+      required: true
   - type: textarea
     id: what
     attributes:
       label: Описание и шаги / Description and steps
-      description: Что делал перед проблемой (персонаж, этаж, предмет, комната) и что ожидал увидеть / what you did, what you expected
+      description: Что делал перед проблемой (персонаж, этаж, предмет, комната, сколько игроков) и что ожидал увидеть. Если можешь, укажи сид забега, он виден на паузе / What you did (character, floor, item, room, number of players) and what you expected. The seed of the run, if you can (it is on the pause screen)
       placeholder: |
         1. Начал забег за Isaac с модом ...
         2. Поднял предмет ...
         3. Игра вылетела
+        Сид / seed: XXXX XXXX
     validations:
       required: true
   - type: textarea
@@ -78,8 +95,8 @@ body:
     attributes:
       label: errors.log
       description: |
-        Ошибки модов загрузчик пишет в сохранение игры, в файл `isaaclua/errors.log`. Достать его: закрой игру, в JKSV (или другом менеджере сохранений) сделай бэкап сохранения The Binding of Isaac и возьми из бэкапа `isaaclua/errors.log`. Файл пишется заново при каждом запуске игры, поэтому снимай его сразу после проблемы, не запуская игру снова.
-        Mod errors go to `isaaclua/errors.log` inside the game's save data: close the game, back up its save with JKSV and take the file from the backup. It is rewritten at every launch, so take it right after the problem.
+        Ошибки модов загрузчик пишет в сохранение игры, в файл `isaaclua/errors.log`. Достать его: закрой игру, в JKSV (или другом менеджере сохранений) сделай бэкап сохранения The Binding of Isaac и возьми из бэкапа `isaaclua/errors.log`. Файл пишется заново при каждом запуске игры, поэтому снимай его сразу после проблемы, не запуская игру снова. Свежие ошибки попадают в файл раз в 20 секунд: если игра не вылетела, подожди полминуты, прежде чем закрывать её. Всё сохранение прикладывать не нужно.
+        Mod errors go to `isaaclua/errors.log` inside the game's save data: close the game, back up its save with JKSV and take the file from the backup. It is rewritten at every launch, so take it right after the problem. New errors reach the file every 20 seconds: if the game still runs, wait half a minute before you close it. The whole save is not needed.
     validations:
       required: false
   - type: textarea
