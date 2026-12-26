@@ -18,8 +18,8 @@ body:
     id: version
     attributes:
       label: Версия isaaclua / isaaclua version
-      description: Строка вверху экрана в забеге, например `isaaclua v1.0.118 (Lua 5.3.6), 12 mod(s) loaded` / the line at the top of the screen in a run
-      placeholder: isaaclua v1.0.118, 12 mod(s) loaded
+      description: Строка вверху экрана в забеге, например `isaaclua v1.0.123 (Lua 5.3.6), 12 mod(s) loaded` / the line at the top of the screen in a run
+      placeholder: isaaclua v1.0.123, 12 mod(s) loaded
     validations:
       required: true
   - type: dropdown

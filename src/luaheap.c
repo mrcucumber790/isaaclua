@@ -9,7 +9,12 @@
  * Size classes, no headers: Lua passes the old block size to its allocator (lua_Alloc osize), so the class of a
  * block is known when it is freed or resized. 16..512 bytes in steps of 16, then four classes per power of two
  * up to 256 KB. A free block of a class keeps the next free one in its first 8 bytes. Bigger blocks (huge tables
- * and strings, few and long-lived) go to malloc directly. */
+ * and strings, few and long-lived) go to malloc directly.
+ *
+ * Spare chunks: in a run the heap still grows, and a chunk fresh from malloc is memory the game has just freed. A late
+ * write of the game into it (0.0, 0.0: an entity's velocity) then hits Lua again (crash 2026-12-25: the function slot
+ * of a running CallInfo was 0). So chunks are taken ahead, filled with a pattern, and wait: the oldest is used first,
+ * and what was written into it meanwhile is reported (errors.log) and does no harm. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +62,48 @@ static void init_sizes(void) {
     }
 }
 
+enum { kSpares = 16 };  // MB
+static const uint64_t kSparePattern = 0xb1a5edc0ffee5afeULL;
+static struct { uint64_t *mem; uint32_t born; } s_spare[kSpares];  // a ring, the oldest at s_spare_first
+static int s_spare_first, s_spares;
+static uint32_t s_ticks;
+static struct { void *at; uint64_t value; uint32_t age; int count; } s_hit;  // the last write found in a spare chunk
+
+/* Once per game update, on the Lua thread. room: there is plenty of free memory; if not, the spares go back */
+void isaaclua_heap_tick(bool room) {
+    s_ticks++;
+    if (!room) {
+        while (s_spares) free(s_spare[(s_spare_first + --s_spares) % kSpares].mem);
+        return;
+    }
+    if (s_spares == kSpares) return;
+    uint64_t *m = (uint64_t *)malloc(kChunk);  // one per update: filling it takes about 0.1 ms
+    if (!m) return;
+    for (size_t i = 0; i < kChunk / 8; i++) m[i] = kSparePattern;
+    int k = (s_spare_first + s_spares++) % kSpares;
+    s_spare[k].mem = m, s_spare[k].born = s_ticks;
+}
+
+static void *take_spare(void) {
+    if (!s_spares) return NULL;
+    uint64_t *m = s_spare[s_spare_first].mem;
+    uint32_t age = s_ticks - s_spare[s_spare_first].born;
+    s_spare_first = (s_spare_first + 1) % kSpares, s_spares--;
+    for (size_t i = 0; i < kChunk / 8; i++)
+        if (m[i] != kSparePattern) {
+            if (!s_hit.count++) s_hit.at = &m[i], s_hit.value = m[i], s_hit.age = age;
+        }
+    return m;
+}
+
+/* what was written into a spare chunk since the last call: how many 8-byte words (0: nothing), the first one, its value,
+ * and for how many updates the chunk had been waiting */
+int isaaclua_heap_late_write(void **at, uint64_t *value, uint32_t *age) {
+    int n = s_hit.count;
+    if (n) *at = s_hit.at, *value = s_hit.value, *age = s_hit.age, s_hit.count = 0;
+    return n;
+}
+
 static void *carve(size_t sz) {
     if (s_cur_left < sz) {
         /* the rest of the old chunk goes to the free lists, biggest class that fits first */
@@ -67,7 +114,9 @@ static void *carve(size_t sz) {
                 s_cur += s_size[c], s_cur_left -= s_size[c];
             }
         size_t want = sz > kChunk / 8 ? sz * 8 : kChunk;  // big classes: room for a few blocks
-        uint8_t *m = (uint8_t *)malloc(want);
+        uint8_t *m = want == kChunk ? (uint8_t *)take_spare() : NULL;
+        if (!m) m = (uint8_t *)malloc(want);
+        if (!m) isaaclua_heap_tick(false), m = (uint8_t *)malloc(want);  // the spares may make room for a bigger one
         if (!m) return NULL;
         s_cur = m, s_cur_left = want, s_chunk_bytes += want;
     }
@@ -126,6 +175,7 @@ void isaaclua_heap_stats(size_t *chunks, size_t *used) {
 
 #ifdef ISAACLUA_HOST_TEST
 #include <stdio.h>
+void *isaaclua_heap_test_spare(int i) { return i < s_spares ? s_spare[(s_spare_first + i) % kSpares].mem : NULL; }
 void isaaclua_heap_dump(void) {  // free blocks by size
     for (int c = 0; c < NCLASS; c++) {
         size_t n = 0;

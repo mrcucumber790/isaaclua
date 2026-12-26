@@ -611,7 +611,21 @@ local wrap_desc = C.wrapper(desc_mt, empty_desc, 0x100)
 local get_room_by_idx = native(NSK .. "5Level12GetRoomByIdxEii", "ppii", "Level.GetRoomByIdx")
 function level:GetRoomByIdx(idx, dim) return wrap_desc(get_room_by_idx(gp(), idx, dim or -1) or empty_desc) end
 local cur_desc = native(NS .. "5Level18GetCurrentRoomDescEv", "pp", "Level.GetCurrentRoomDesc")
-function level:GetCurrentRoomDesc() return wrap_desc(cur_desc(gp()) or empty_desc) end
+local early_descs = setmetatable({}, {__mode = "k"})  -- asked for while the mods load
+function level:GetCurrentRoomDesc()
+  local p = cur_desc(gp())
+  local d = wrap_desc(p or empty_desc)
+  if early_descs and rawget(d, "_p") == empty_desc then early_descs[d] = true end
+  return d
+end
+-- PC has its Level before the mods load, so a descriptor a mod keeps from then becomes a real room's with the first floor
+-- (MinimapAPI's cache.RoomDescriptor, read in its POST_NEW_LEVEL: "field 'Data'" was nil once per launch)
+C.early_descs_bind = function()
+  local p = cur_desc(gp())
+  if not p or not C.mem_ok(p, 0x100) then return end
+  for d in pairs(early_descs or {}) do rawset(d, "_p", p) end
+  early_descs = nil
+end
 local last_desc = native(NS .. "5Level15GetLastRoomDescEv", "pp", "Level.GetLastRoomDesc")
 function level:GetLastRoomDesc() return wrap_desc(last_desc(gp())) end
 function level:GetRooms()  -- RoomDescriptor[...] at Level+0x18, 0x100 bytes each
@@ -3432,6 +3446,11 @@ local function lent_hooks()
   end)
 end
 -- effects do not outlive the room
+do
+  local bind = C.early_descs_bind
+  C.early_descs_bind = nil
+  Isaac.AddPriorityCallback(internal_mod, ModCallbacks.MC_POST_NEW_LEVEL, -1000000, function() if bind then bind() bind = nil end end)
+end
 Isaac.AddPriorityCallback(internal_mod, ModCallbacks.MC_POST_NEW_ROOM, -1000, function()
   for _, e in ipairs(lua_ents) do rawget(e, "_f")._removed = true end
   lua_ents = {}

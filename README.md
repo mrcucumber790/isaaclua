@@ -9,7 +9,7 @@ are loaded as they are, without changing their files.
 
 Found a bug, or have an idea? [Tell me here](https://github.com/mrcucumber790/isaaclua/issues/new/choose).
 
-Current version: **1.0.118**.
+Current version: **1.0.123**.
 
 ## What works
 
@@ -41,7 +41,7 @@ other build of the game the plugin turns itself off.
 2. Copy the `atmosphere/` folder from the zip to the root of the SD card.
 3. Put PC mods into `sd:/atmosphere/contents/010021C000B6A000/romfs/mods/`, one folder per mod, exactly
    as in the PC `mods` folder. You can take them from your PC game or from the Steam Workshop.
-4. Start the game. In a run, a line at the top of the screen shows `isaaclua v1.0.118 (Lua 5.3.6), N mod(s) loaded`.
+4. Start the game. In a run, a line at the top of the screen shows `isaaclua v1.0.123 (Lua 5.3.6), N mod(s) loaded`.
 
 To turn a mod off, put an empty `disable.it` file in its folder, or use the Mods menu.
 
@@ -143,12 +143,16 @@ Settings live in `romfs/isaaclua.ini`. Every option is described inside the file
 - **Speed.** Big mods are slower than on PC, see [Mods with known problems](#mods-with-known-problems). With an
   average set of mods, the game holds 60 FPS.
 - **Memory and file count.**
+  - After about an hour of play with 40 mods little memory is left. The loader then clears its caches and writes
+    `low memory` to `errors.log`. No crash was seen from it; restarting the game frees the memory.
   - Mods get up to 512 MB of memory. A very large set of mods at once (~200) can crash when a
     run starts.
   - Atmosphère's romfs has a file-count limit: thousands of mod files together can hang the game at boot.
 - **Turning a mod off while the game is running can break mods that depend on it.** For example, StageAPI
   is needed by Minimap API's map and Fiend Folio. Restart the game after changing the mod set.
 - **Mod errors are not shown on screen by default.** Set `errors = 1` to see them.
+- **Messages that mods print are not shown on screen, as on PC.** `print` goes to the debug console, and the last
+  messages (also `Isaac.DebugString`) stand at the end of `errors.log` when there was an error or a warning.
 - **`errors.log` is rewritten at every launch.** It is the log of mod errors, kept in the game's save.
   Back it up right after a problem.
 

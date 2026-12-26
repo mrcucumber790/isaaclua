@@ -45,7 +45,7 @@ void isaaclua_write(const char *s, size_t l) {
         if (s[i] == '\n' || n == sizeof line - 1) {
             line[n] = 0;
             console_note(line, OVERLAY_INFO);
-            overlay_add(line, OVERLAY_INFO);
+            mod_note(line);
             n = 0;
             if (s[i] == '\n') continue;
         }
@@ -129,6 +129,42 @@ static void log_add(const char *text, int kind) {
         autotest_log(line, false);
     }
 }
+/* What mods print or write with Isaac.DebugString. PC never puts it on the picture: print goes to the debug console
+ * (0x7fc830), DebugString to log.txt (0x80b790). Here the last few KB are kept and written below the errors in
+ * errors.log, each time that file is written for a new error: messages alone cause no writing to the save. */
+#define MOD_LOG_MAX (8 * 1024)
+static char s_mod_log[MOD_LOG_MAX + 1];
+static size_t s_mod_log_n;
+void mod_note(const char *text) {
+    static char last[256];
+    char line[256];
+    size_t n = strlen(text);
+    if (n >= sizeof line) n = sizeof line - 1;
+    memcpy(line, text, n);
+    line[n] = 0;
+    char tagged[280];
+    snprintf(tagged, sizeof tagged, "[isaaclua] %s", line);
+    plugin_log(tagged);
+    if (strcmp(line, last) == 0) return;  // the same line every frame: once
+    memcpy(last, line, n + 1);
+    if (s_mod_log_n + n + 1 > MOD_LOG_MAX) {  // full: the older half goes, up to a line's end
+        size_t cut = MOD_LOG_MAX / 2;
+        while (cut < s_mod_log_n && s_mod_log[cut - 1] != '\n') cut++;
+        memmove(s_mod_log, s_mod_log + cut, s_mod_log_n - cut);
+        s_mod_log_n -= cut;
+    }
+    memcpy(s_mod_log + s_mod_log_n, line, n);
+    s_mod_log_n += n;
+    s_mod_log[s_mod_log_n++] = '\n';
+    s_mod_log[s_mod_log_n] = 0;
+}
+static const char *log_text(size_t *len) {  // errors.log: the errors, then the mods' last messages
+    static char out[sizeof s_log + sizeof s_mod_log + 64];
+    int n = snprintf(out, sizeof out, "%s%s%s", s_log, s_mod_log_n ? "\n--- last messages of mods (print, Isaac.DebugString):\n" : "",
+                     s_mod_log);
+    *len = (size_t)n;
+    return out;
+}
 #ifdef ISAACLUA_DEBUG
 /* a file the game only tries before the plain one: a floor's own look (monster_downpour.pcx), a skin colour
  * (costume_black.pcx), a champion's, the Japanese and Korean fonts the Switch build lacks */
@@ -170,7 +206,9 @@ static void log_flush(void) {  // once per rendered frame; errors.log is written
     if (!last) last = now - 17000;  // the first errors (loading the mods) are written within 3 s
     if (!s_log_dirty || now - last < 20000 || !nnfs_IsMounted("sdmc")) return;
     last = now;
-    s_log_dirty = !isaaclua_save_later("errors.log", s_log, s_log_n);
+    size_t len;
+    const char *text = log_text(&len);
+    s_log_dirty = !isaaclua_save_later("errors.log", text, len);
 }
 
 static int s_errors;  // errors shown so far (host test, autotest)
@@ -202,7 +240,7 @@ static int core_con_message(lua_State *L) {  // core.con_message() -> text, kind
 
 void overlay_add(const char *text, int kind) {
     char tagged[1024];
-    if (kind != OVERLAY_INFO) console_note(text, kind);  // what mods only write to the log stays out of the console
+    if (kind != OVERLAY_INFO) console_note(text, kind);  // not the loader's own version line
     if (kind == OVERLAY_ERROR) s_errors++;
     if (kind != OVERLAY_INFO) log_add(text, kind);
     snprintf(tagged, sizeof tagged, "[isaaclua] %s", text);
@@ -426,6 +464,7 @@ static void hitch_frame(void) {  // once per rendered frame
     s_hitch_last = now, s_hitch_kb = kb;
 }
 static int c_keep_images(lua_State *l);
+static int c_free_watch(lua_State *l), c_census(lua_State *l);
 static int c_hitch(lua_State *l) {
     double ms = (double)nnosGetSystemTickFrequency() / 1000;
     if (lua_gettop(l) >= 1) {
@@ -997,6 +1036,10 @@ static int c_remote_log(lua_State *l) {  // core.remote_log(): errors.log as it 
     lua_pushlstring(l, s_log, s_log_n);
     return 1;
 }
+static int c_remote_mod_log(lua_State *l) {  // core.remote_mod_log(): the last messages of mods
+    lua_pushlstring(l, s_mod_log, s_mod_log_n);
+    return 1;
+}
 /* core.no_pads(true): the game does not notice that a controller went away (else, with the real one asleep, it stops a remote
    test with the console's controller window, which only a real button closes). Off until asked for. */
 static bool (*s_pad_lost)(void *, unsigned, unsigned);
@@ -1058,6 +1101,8 @@ static void remote_open(lua_State *l) {
 #endif
     lua_pushcfunction(l, c_remote_log);
     lua_setfield(l, -2, "remote_log");
+    lua_pushcfunction(l, c_remote_mod_log);
+    lua_setfield(l, -2, "remote_mod_log");
     lua_pushcfunction(l, c_no_pads);
     lua_setfield(l, -2, "no_pads");
     lua_pushcfunction(l, c_gamefile);
@@ -1176,7 +1221,7 @@ static int load_mods(bool fs, bool lua) {
  * 75-110 MB in use (HW 1.0.24), and the game was left with 42 MB. So 150 while the mods load, where nobody sees a
  * hitch, and in a run once kPauseFree is not there in one piece (host, 24 mods: Lua's heap 155 -> 127 MB, the same
  * time per frame); 200 otherwise. */
-enum { kPauseTight = 150, kPauseLoose = 200, kPauseFree = 160 << 20 };
+enum { kPauseTight = 150, kPauseLoose = 200, kPauseFree = 160 << 20, kSpareFree = 64 << 20 };
 /* The collector's speed against the allocations. Lua's 200 lets the heap grow by half of what is in use while one collection
  * runs, and what it grew to is taken from the game for good (HW: 80-180 MB in use, 297-338 MB taken, most of it before the
  * run's first seconds). 800 takes a third less memory for the same work in total, but in bigger pieces: a heavy frame gets
@@ -1267,6 +1312,10 @@ static bool lua_start(void) {
 #ifndef ISAACLUA_HOST_TEST
     lua_pushcfunction(L, c_keep_images);
     lua_setfield(L, -2, "keep_images");
+    lua_pushcfunction(L, c_free_watch);
+    lua_setfield(L, -2, "free_watch");
+    lua_pushcfunction(L, c_census);
+    lua_setfield(L, -2, "census");
 #endif
 #endif
     lua_getfield(L, LUA_REGISTRYINDEX, "isaaclua.game");
@@ -1739,10 +1788,13 @@ static bool low_memory_due(int level, bool failed, u64 now) {
     if (level >= s_low_level) return false;
     return level <= 16 || !s_low_time || now - s_low_time >= 20;
 }
+static bool s_heap_room;  // kSpareFree is there: chunks for Lua may be taken ahead
 static void relieve_low_memory(void) {
     void *room = malloc(kPauseFree);
     if (L) lua_gc(L, LUA_GCSETPAUSE, room ? kPauseLoose : kPauseTight);
     free(room);
+    free(room = malloc(kSpareFree));
+    s_heap_room = room != NULL;
     s64 f = nnosGetSystemTickFrequency();
     u64 now = f > 0 ? (u64)(nnosGetSystemTick() / f) + 1 : 1;
     if (!low_memory_due(s_mem_low ? 0 : free_level(), s_mem_low, now)) return;
@@ -1768,16 +1820,173 @@ static void relieve_low_memory(void) {
  * mid-room (HW 0.69: Entity_NPC::ai_hush -> Game::SpawnEx -> AnmCache::Preload2). */
 void *nn_new(size_t) __asm__("_Znwm");
 void *nn_new_array(size_t) __asm__("_Znam");
+void nn_delete(void *) __asm__("_ZdlPv");
 enum { kBigAlloc = 64 << 10 };
 static void check_big_alloc(size_t n) {
     if (n < kBigAlloc) return;
     void *p = malloc(n);
     if (p) { free(p); return; }
-    if (L) lua_gc(L, LUA_GCCOLLECT, 0);
+    if (L && nnosGetCurrentThread() == s_lua_thread) lua_gc(L, LUA_GCCOLLECT, 0);  // not from the game's loading threads
     s_mem_low = true;
 }
+#ifdef ISAACLUA_DEBUG
+/* core.free_watch(true): finds the game's writes into objects it has deleted. A deleted block of 64 B..16 KB is not given
+ * back at once: it waits behind up to 4096 others with a copy of its content, and what changed meanwhile goes to errors.log
+ * with the place of the delete. The game sees no difference (the memory still reads as after a free). */
+enum { kSizes = 1 << 18, kWait = 4096, kWaitBytes = 24 << 20 };
+static struct { uintptr_t p; u32 n; } s_sizes[kSizes];  // operator new's sizes, by address (a later block may push one out)
+static struct { u8 *p, *copy; u32 n, lr, tick; } s_wait[kWait];
+static u32 s_wait_first, s_waiting, s_wait_bytes, s_watched;
+static bool s_free_watch;
+static char s_watch_lock;
+static u32 size_slot(uintptr_t p) { return (u32)((p >> 4) * 0x9e3779b1u) >> 14; }
+static void *size_note(void *p, size_t n) {
+    u32 i = size_slot((uintptr_t)p);
+    __atomic_store_n(&s_sizes[i].p, (uintptr_t)p, __ATOMIC_RELAXED), s_sizes[i].n = n > 0xffffffffu ? 0 : (u32)n;
+    return p;
+}
+/* core.census(true): from now on every block the game takes (operator new, malloc) is counted by the place that asked for it,
+ * four return addresses deep; core.census(n) lists the n places that hold the most memory now, core.census(false) ends it.
+ * What grows from run to run is a leak or a cache. */
+enum { kBlocks = 1 << 20, kPlaces = 1 << 13 };
+static struct Block { uintptr_t p; u32 n, place; } *s_blocks;
+static struct Place { u32 lr[4], bytes, blocks; } *s_places;
+static u32 s_census_n, s_census_lost;
+static char s_census_lock;
+static bool s_census;
+static u32 block_home(uintptr_t p) { return (u32)(((p >> 4) * 0x9e3779b97f4a7c15ull) >> 44); }
+static void census_lock(void) { while (__atomic_test_and_set(&s_census_lock, __ATOMIC_ACQUIRE)) {} }
+static void census_add(void *p, size_t n, const uintptr_t *frame) {
+    if (!s_census || !p) return;
+    u32 lr[4] = {0}, h = 0;
+    uintptr_t lo = (uintptr_t)frame;
+    for (int i = 0; i < 4 && (uintptr_t)frame >= lo && (uintptr_t)frame < lo + 0x10000 && !((uintptr_t)frame & 15); i++) {
+        uintptr_t a = frame[1] - (uintptr_t)s_rep.base;
+        if (a >= 0x4000000) break;  // not the game's code
+        lr[i] = (u32)a, h = (h ^ (u32)a) * 0x9e3779b1u;
+        if (!frame[0] || frame[0] <= (uintptr_t)frame) break;
+        frame = (const uintptr_t *)frame[0];
+    }
+    census_lock();
+    u32 k = h >> 19, tries = 0;
+    while (s_places[k].blocks | s_places[k].lr[0] && memcmp(s_places[k].lr, lr, sizeof lr) && tries++ < kPlaces) k = (k + 1) % kPlaces;
+    if (s_census_n < kBlocks * 3 / 4 && tries < kPlaces) {
+        memcpy(s_places[k].lr, lr, sizeof lr);
+        s_places[k].bytes += (u32)n, s_places[k].blocks++;
+        u32 i = block_home((uintptr_t)p);
+        while (s_blocks[i].p && s_blocks[i].p != (uintptr_t)p) i = (i + 1) % kBlocks;
+        if (!s_blocks[i].p) s_census_n++;
+        s_blocks[i].p = (uintptr_t)p, s_blocks[i].n = (u32)n, s_blocks[i].place = k;
+    } else s_census_lost++;
+    __atomic_clear(&s_census_lock, __ATOMIC_RELEASE);
+}
+static void census_del(void *p) {
+    if (!s_census || !p) return;
+    census_lock();
+    u32 i = block_home((uintptr_t)p);
+    while (s_blocks[i].p && s_blocks[i].p != (uintptr_t)p) i = (i + 1) % kBlocks;
+    if (s_blocks[i].p) {
+        s_places[s_blocks[i].place].bytes -= s_blocks[i].n, s_places[s_blocks[i].place].blocks--, s_census_n--;
+        for (u32 j = i;;) {  // close the gap
+            s_blocks[i].p = 0;
+            for (;;) {
+                j = (j + 1) % kBlocks;
+                if (!s_blocks[j].p) goto out;
+                u32 home = block_home(s_blocks[j].p);
+                if (i <= j ? (home <= i || home > j) : (home <= i && home > j)) break;
+            }
+            s_blocks[i] = s_blocks[j], i = j;
+        }
+    }
+out:
+    __atomic_clear(&s_census_lock, __ATOMIC_RELEASE);
+}
+#define FRAME ((const uintptr_t *)__builtin_frame_address(0))
+static void *hk_new(size_t n) { check_big_alloc(n); void *p = size_note(nn_new(n), n); census_add(p, n, FRAME); return p; }
+static void *hk_new_array(size_t n) { check_big_alloc(n); void *p = size_note(nn_new_array(n), n); census_add(p, n, FRAME); return p; }
+static void *hk_malloc(size_t n) { void *p = malloc(n); census_add(p, n, FRAME); return p; }
+static void *hk_calloc(size_t a, size_t b) { void *p = calloc(a, b); census_add(p, a * b, FRAME); return p; }
+static void *hk_realloc(void *o, size_t n) { census_del(o); void *p = realloc(o, n); census_add(p, n, FRAME); return p; }
+static void hk_free(void *p) { census_del(p); free(p); }
+static void hk_delete_array(void *p) { census_del(p); nn_delete(p); }
+static int c_census(lua_State *l) {
+    if (lua_isboolean(l, 1)) {
+        bool on = lua_toboolean(l, 1);
+        if (on && !s_blocks) s_blocks = calloc(kBlocks, sizeof *s_blocks), s_places = calloc(kPlaces, sizeof *s_places);
+        s_census = on && s_blocks && s_places;
+        if (!on && s_blocks) memset(s_blocks, 0, kBlocks * sizeof *s_blocks), memset(s_places, 0, kPlaces * sizeof *s_places), s_census_n = 0;
+        return lua_pushboolean(l, s_census), 1;
+    }
+    if (!s_census) return 0;
+    int top = (int)luaL_optinteger(l, 1, 20);
+    static u8 shown[kPlaces];
+    memset(shown, 0, sizeof shown);
+    u64 all = 0;
+    for (int k = 0; k < kPlaces; k++) all += s_places[k].bytes;
+    char line[160];
+    luaL_Buffer b;
+    luaL_buffinit(l, &b);
+    snprintf(line, sizeof line, "%u KB in %u blocks, %u not counted\n", (unsigned)(all >> 10), (unsigned)s_census_n, (unsigned)s_census_lost);
+    luaL_addstring(&b, line);
+    for (int t = 0; t < top; t++) {
+        int best = -1;
+        for (int k = 0; k < kPlaces; k++) if (!shown[k] && s_places[k].bytes && (best < 0 || s_places[k].bytes > s_places[best].bytes)) best = k;
+        if (best < 0) break;
+        shown[best] = 1;
+        const struct Place *q = &s_places[best];
+        snprintf(line, sizeof line, "%u KB %u x %x %x %x %x\n", (unsigned)(q->bytes >> 10), (unsigned)q->blocks, (unsigned)q->lr[0], (unsigned)q->lr[1], (unsigned)q->lr[2], (unsigned)q->lr[3]);
+        luaL_addstring(&b, line);
+    }
+    luaL_pushresult(&b);
+    return 1;
+}
+static void watch_out(void) {  // the oldest leaves (under the lock)
+    u32 i = s_wait_first;
+    s_wait_first = (i + 1) % kWait, s_waiting--, s_wait_bytes -= s_wait[i].n;
+    static struct { u32 lr, off; } seen[64];
+    static int nseen;
+    for (u32 o = 0; o + 4 <= s_wait[i].n; o += 4) {
+        u32 was = *(u32 *)(s_wait[i].copy + o), is = *(u32 *)(s_wait[i].p + o);
+        if (was == is) continue;
+        bool old = nseen == 64;
+        for (int k = 0; k < nseen && !old; k++) old = seen[k].lr == s_wait[i].lr && seen[k].off == o;
+        if (old) continue;
+        seen[nseen].lr = s_wait[i].lr, seen[nseen++].off = o;
+        char msg[200];
+        snprintf(msg, sizeof msg, "late write: +0x%x of 0x%x bytes deleted at Repentance+0x%x (frame %u): 0x%08x -> 0x%08x (%g), type %d",
+                 (unsigned)o, (unsigned)s_wait[i].n, (unsigned)s_wait[i].lr, (unsigned)s_wait[i].tick, (unsigned)was, (unsigned)is,
+                 (double)*(float *)&is, s_wait[i].n > kEnt_Type + 4 ? *(int *)(s_wait[i].copy + kEnt_Type) : 0);
+        overlay_add(msg, OVERLAY_WARN);
+    }
+    free(s_wait[i].copy);
+    nn_delete(s_wait[i].p);
+}
+static bool watch_take(void *p, u32 lr, u32 tick) {  // true: the block waits, no delete now
+    u32 k = size_slot((uintptr_t)p), n = s_sizes[k].p == (uintptr_t)p ? s_sizes[k].n : 0;
+    s_sizes[k].p = 0;
+    if (!s_free_watch || n < 64 || n > 0x4000 || nnosGetCurrentThread() != s_lua_thread) return false;
+    if (__atomic_test_and_set(&s_watch_lock, __ATOMIC_ACQUIRE)) return false;
+    u8 *copy = malloc(n);
+    if (copy) {
+        memcpy(copy, p, n);
+        while (s_waiting && (s_waiting == kWait || s_wait_bytes + n > kWaitBytes)) watch_out();
+        u32 i = (s_wait_first + s_waiting++) % kWait;
+        s_wait[i].p = p, s_wait[i].copy = copy, s_wait[i].n = n, s_wait[i].lr = lr, s_wait[i].tick = tick;
+        s_wait_bytes += n, s_watched++;
+    }
+    __atomic_clear(&s_watch_lock, __ATOMIC_RELEASE);
+    return copy != NULL;
+}
+static int c_free_watch(lua_State *l) {  // core.free_watch([on]) -> blocks waiting, their KB, blocks watched so far
+    if (!lua_isnone(l, 1)) s_free_watch = lua_toboolean(l, 1);
+    if (!s_free_watch) while (s_waiting) watch_out();
+    lua_pushinteger(l, s_waiting), lua_pushinteger(l, s_wait_bytes >> 10), lua_pushinteger(l, s_watched);
+    return 3;
+}
+#else
 static void *hk_new(size_t n) { check_big_alloc(n); return nn_new(n); }
 static void *hk_new_array(size_t n) { check_big_alloc(n); return nn_new_array(n); }
+#endif
 typedef void (*ChangeRoomFn)(void *, int, int);
 static ChangeRoomFn s_level_change_room;
 /* a room was entered: POST_NEW_ROOM on the next tick even when the room's enter frame is the same as the last one
@@ -1872,7 +2081,64 @@ static void game_start_events(void) {
     heap_note(2);
 }
 
-static void game_tick(void) {
+#ifdef ISAACLUA_DEBUG
+/* who freed the memory a late write goes to: the game's last operator delete calls (GOT), any thread */
+enum { kFrees = 1 << 17 };
+static struct { uintptr_t p; u32 lr, tick; } s_frees[kFrees];
+static u32 s_free_n;
+static void free_note(void *p, uintptr_t lr) {
+    if (!p) return;
+    u32 i = __atomic_fetch_add(&s_free_n, 1, __ATOMIC_RELAXED) % kFrees;
+    s_frees[i].p = (uintptr_t)p, s_frees[i].lr = (u32)(lr - (uintptr_t)s_rep.base), s_frees[i].tick = s_last_frame;
+}
+static void hk_delete(void *p) {
+    uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+    census_del(p);
+    free_note(p, lr);
+    if (p && watch_take(p, (u32)(lr - (uintptr_t)s_rep.base), s_last_frame)) return;
+    nn_delete(p);
+}
+static void frees_report(uintptr_t at) {  // the blocks freed last that began at most 64 KB before it, the nearest first
+    uintptr_t below = at + 1;
+    for (int k = 0; k < 4; k++) {
+        int best = -1;
+        for (int i = 0; i < kFrees; i++)
+            if (s_frees[i].p && s_frees[i].p < below && at - s_frees[i].p < 0x10000 && (best < 0 || s_frees[i].p > s_frees[best].p)) best = i;
+        if (best < 0) return;
+        char msg[120];
+        snprintf(msg, sizeof msg, "  +0x%x of a block freed in frame %u from Repentance+0x%x", (unsigned)(at - s_frees[best].p),
+                 (unsigned)s_frees[best].tick, (unsigned)s_frees[best].lr);
+        overlay_add(msg, OVERLAY_WARN);
+        below = s_frees[best].p;
+    }
+}
+#endif
+/* chunks for Lua taken ahead (luaheap.c), and what the game wrote into them after it had freed that memory */
+static void heap_tick(void) {
+    if (!isaaclua_lua_heap) return;
+    isaaclua_heap_tick(s_heap_room && !s_mem_low);
+    void *at;
+    uint64_t v;
+    uint32_t age;
+    static int told;
+    int n = isaaclua_heap_late_write(&at, &v, &age);
+    if (!n || told++ >= 8) return;
+    float f[2];
+    memcpy(f, &v, sizeof f);
+    char msg[200];
+    snprintf(msg, sizeof msg, "memory overwritten: a free block, %d x 8 bytes, first 0x%016llx (%g, %g) at %p, waited %u updates; no harm done",
+             n, (unsigned long long)v, (double)f[0], (double)f[1], at, (unsigned)age);
+    overlay_add(msg, OVERLAY_WARN);
+#ifdef ISAACLUA_DEBUG
+    frees_report((uintptr_t)at);
+#endif
+}
+
+/* updated: Game::Update went all the way (its frame counter moved). PC calls MC_POST_UPDATE at the very end of Game::Update
+ * (0x6ce73a), after the counter (0x6ce5a3): with the pause menu, a room or floor transition, the big item animation or the
+ * death screen up the function returns before both, so mods stand still too. Until 1.0.118 it came 30 times a second in the
+ * pause as well, with the same frame count each time (HW 2026-12-26). */
+static void game_tick(bool updated) {
 #define last_frame s_last_frame
 #define last_stage s_last_stage
 #define last_enter s_last_enter
@@ -1883,6 +2149,7 @@ static void game_tick(void) {
     u32 frame = *(u32 *)(g + kGame_FrameCount), stage = *(u32 *)(g + kGame_Stage);
     static u32 mem_frame;  // also mid-room: once a second, or after a failed new
     if (s_mem_low || frame - mem_frame >= 60) mem_frame = frame, relieve_low_memory();
+    heap_tick();
     u32 enter = r ? *(u32 *)(r + kRoom_EnterFrame) : 0;
     bool new_run = !s_in_run || (s_game_init ? s_start_pending : frame < last_frame);
     bool continued = new_run && s_start_continued;
@@ -1902,7 +2169,7 @@ static void game_tick(void) {
     if (new_room) run(MC_POST_NEW_ROOM, false, 0, NULL, 0, 0), hitch_add(HI_ROOM, t0);
     if (new_run) run_args(MC_POST_GAME_STARTED, false, 0, "b", (int)continued);
     s_in_run = true, last_frame = frame, last_stage = stage, last_enter = enter, last_room = r;
-    run(MC_POST_UPDATE, false, 0, NULL, 0, 0);
+    if (updated || new_run) run(MC_POST_UPDATE, false, 0, NULL, 0, 0);
     if (new_run) heap_note(2);
     gc_hurry_tick();
     kb_end_update();
@@ -3251,17 +3518,24 @@ static bool console_pause(void) {  // as on PC, where Game::Update is skipped wh
     syskb_update();
     return true;
 }
+static bool update_moved(void *game) {  // Game::Update; true: a whole update, not one the pause or a transition cut short
+    u8 *g = game_ptr();
+    u32 before = g ? *(u32 *)(g + kGame_FrameCount) : 0;
+    s_game_update(game);
+    g = game_ptr();
+    return g && *(u32 *)(g + kGame_FrameCount) != before;
+}
 static void hk_game_update(void *game) {
     if (s_defer_lua) lua_load_deferred();
     game_start_events();
     if (rp_frozen()) return;  // REP+ "REVIVE PLAYER" screen: the game stands still
     if (console_pause()) return;
-    s_game_update(game);
+    bool updated = update_moved(game);
     g_engine_ready = true;
     install_late_hooks();
     shader_update();
     env_guard();
-    game_tick();
+    game_tick(updated);
 }
 
 /* Manager::GetChallengeParams(id) = params vector (Manager+0x36740, 0xf0 each) + id*0xf0, unchecked. Continuing a
@@ -3383,7 +3657,7 @@ static void hk_player_update(void *e) {
     s_input_ent = prev_ent;
     if (!s_have_game_update && e == api_player(0)) {  // no Game::Update hook: tick from player 1
         install_late_hooks();
-        game_tick();
+        game_tick(true);
     }
     /* a player update outside a started run gets no callbacks: on a restart Switch updates the players once
      * from Game::InterpolatePositions after Game::Init / Game::Exit, before the Game::Update that starts the run
@@ -4320,6 +4594,14 @@ static void on_module_loaded(const struct nnro_Module *m) {
                                                  (void *)hk_level_change_room);
     hook_got(&s_rep, "_Znwm", (void *)hk_new);
     hook_got(&s_rep, "_Znam", (void *)hk_new_array);
+#ifdef ISAACLUA_DEBUG
+    hook_got_to(&s_rep, "_ZdlPv", (void *)hk_delete, (void *)nn_delete);  // not called yet at this point: unbound
+    hook_got_to(&s_rep, "_ZdaPv", (void *)hk_delete_array, (void *)nn_delete);
+    hook_got_to(&s_rep, "malloc", (void *)hk_malloc, (void *)malloc);
+    hook_got_to(&s_rep, "calloc", (void *)hk_calloc, (void *)calloc);
+    hook_got_to(&s_rep, "realloc", (void *)hk_realloc, (void *)realloc);
+    hook_got_to(&s_rep, "free", (void *)hk_free, (void *)free);
+#endif
     s_game_end = (GameEndFn)hook_got(&s_rep, "_ZN15IsaacRepentance4Game3EndENS_7eEndingE", (void *)hk_game_end);
     s_spawn_ex = (SpawnExFn)hook_got(
         &s_rep, "_ZN15IsaacRepentance4Game7SpawnExENS_11eEntityTypeEjRKN4KAGE4Math7Vector2ES6_PNS_6EntityEjjj", (void *)hk_spawn_ex);
@@ -4502,9 +4784,9 @@ void test_set_originals(VoidFn update, VoidFn hud, VoidFn eval, VoidFn player_up
 }
 void test_game_update(void *g) {
     if (console_pause()) return;
-    s_game_update(g);
+    bool updated = update_moved(g);
     g_engine_ready = true;
-    game_tick();
+    game_tick(updated);
 }
 void test_hud_render(void *h) { hk_hud_render(h); }
 lua_State *test_lua_state(void) { return L; }
@@ -4564,6 +4846,7 @@ int test_corrupt_env(void) {
     return ok;
 }
 void *test_modfs_hook(void *orig) { return modfs_hook(orig); }
+const char *test_log(void) { return s_log; }
 void test_evaluate_items(void *p) { hk_evaluate_items(p); }
 void test_player_update(void *p) { hk_player_update(p); }
 void test_pickup_update(void *p) { hk_pickup_update(p); }
@@ -4580,6 +4863,18 @@ const char *test_lua_eval(const char *expr) {
     return out;
 }
 #ifdef ISAACLUA_DEBUG
+bool test_free_watch(void) {  // core.free_watch: a write into a deleted object is found, an untouched one gives nothing
+    s_free_watch = true;
+    u8 *a = hk_new(0x2a00), *b = hk_new(0x2a00), *c = hk_new(32);
+    memset(a, 7, 0x2a00), memset(b, 7, 0x2a00);
+    hk_delete(a), hk_delete(b), hk_delete(c);
+    bool waits = s_waiting == 2;  // the small one went at once
+    *(Vector2 *)(b + 0x350) = (Vector2){0, 0};
+    while (s_waiting) watch_out();
+    s_free_watch = false;
+    const char *m = strstr(s_log, "late write: +0x350 of 0x2a00 bytes");
+    return waits && m && strstr(m, "+0x354") && !strstr(m, "+0x358") && !strstr(s_log, "late write: +0x0 ");
+}
 const char *test_hitch(float ms) {  // core.hitch
     static char out[8192];
     lua_pushcfunction(L, c_hitch);
@@ -4630,6 +4925,13 @@ void test_entity_render(void *e, Vector2 off) {
     else hk_effect_render(e, &off);
 }
 int test_errors(void) { return s_errors; }
+const char *test_mod_log(void) { return s_mod_log; }
+const char *test_log_text(void) { size_t n; return log_text(&n); }
+int test_on_screen(const char *part) {  // lines on the overlay with this text
+    int n = 0;
+    for (int i = 0; i < OVERLAY_LINES; i++) n += s_overlay[i].ttl > 0 && strstr(s_overlay[i].text, part) != NULL;
+    return n;
+}
 static void t_level_init(void *l) { (void)l; }
 /* hook Level::Init (as on Switch); then a call of it */
 void test_hook_level_init(void) { s_level_init = t_level_init; }

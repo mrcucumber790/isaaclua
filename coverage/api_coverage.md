@@ -1,4 +1,4 @@
-# PC API coverage in isaaclua 1.0.118
+# PC API coverage in isaaclua 1.0.123
 
 Checked on the Switch on 2026-11-12 (0.99.162); names added since then were found in the source. The test mod `apichk` reads every name from IsaacDocs, both on a
 real object in a run (player, room, door, tear and so on) and on the class's global table.

@@ -1049,7 +1049,8 @@ static int c_memfree(lua_State *L) {  // core.memfree() -> the largest block mal
     int lo = 0, hi = 4096;
     while (lo < hi) {
         int mid = (lo + hi + 1) / 2;
-        void *p = malloc((size_t)mid << 20);
+        /* volatile: -fhosted takes a malloc whose block nobody uses for one that always works (1.0.67-1.0.121 said 4096) */
+        void *volatile p = malloc((size_t)mid << 20);
         if (p) free(p), lo = mid;
         else hi = mid - 1;
     }
@@ -1062,7 +1063,8 @@ static u64 svc_info(u32 id) {  // svcGetInfo(id, current process, 0); 0 on error
     return 0;  // host tests
 #else
     register u64 x0 __asm__("x0") = 0, x1 __asm__("x1") = id, x2 __asm__("x2") = 0xffff8001, x3 __asm__("x3") = 0;
-    __asm__ volatile("svc 0x29" : "+r"(x0), "+r"(x1) : "r"(x2), "r"(x3) : "memory");
+    __asm__ volatile("svc 0x29" : "+r"(x0), "+r"(x1) , "+r"(x2), "+r"(x3) :: "memory", "cc", "x4", "x5", "x6", "x7", "x8", "x9",
+                     "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");  // the kernel clears them all (HW 2026-12-26)
     return x0 ? 0 : x1;
 #endif
 }
@@ -1073,12 +1075,13 @@ static int c_meminfo(lua_State *L) {
     lua_pushinteger(L, (lua_Integer)(svc_info(7) >> 20));
     return 2;
 }
-/* core.memtotal() -> MB malloc gives in all now (1 MB blocks, then 64 KB ones, freed at once): the heap is
- * fragmented, so the largest block (memfree) says little about how much is left. */
+/* core.memtotal() -> MB malloc gives in all now (16 MB blocks, then 4 and 1 MB ones, freed at once): the heap is
+ * fragmented, so the largest block (memfree) says little about how much is left. The smaller holes stay for the game's
+ * other threads, which may ask for memory meanwhile. */
 static int c_memtotal(lua_State *L) {
     void **head = NULL;
     size_t kb = 0;
-    for (size_t sz = 1 << 20; sz >= (64 << 10); sz >>= 4)
+    for (size_t sz = 16 << 20; sz >= (1 << 20); sz >>= 2)
         for (void **p; kb < (4u << 20) && (p = malloc(sz)); kb += sz >> 10) *p = head, head = p;
     while (head) {
         void **n = *head;

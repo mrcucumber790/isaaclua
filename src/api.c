@@ -323,7 +323,7 @@ static Vector2 check_vector(lua_State *L, int idx) {
 static int l_debug_string(lua_State *L) {
     size_t n;
     const char *s = luaL_tolstring(L, 1, &n);
-    overlay_add(s, OVERLAY_INFO);
+    mod_note(s);
     return 0;
 }
 

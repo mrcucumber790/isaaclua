@@ -31,6 +31,6 @@ body:
     id: version
     attributes:
       label: Версия isaaclua, если знаешь / isaaclua version, if you know it
-      placeholder: isaaclua v1.0.118
+      placeholder: isaaclua v1.0.123
     validations:
       required: false

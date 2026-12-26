@@ -8,6 +8,7 @@ typedef struct lua_State lua_State;
 /* on-screen message log (drawn from the HUD render hook) */
 enum { OVERLAY_INFO = 0, OVERLAY_WARN = 1, OVERLAY_ERROR = 2 };
 void overlay_add(const char *text, int kind);
+void mod_note(const char *text);  // a mod's print or Isaac.DebugString: kept for errors.log, not shown
 void plugin_log(const char *s);
 
 extern bool g_in_render;      // RenderText only draws while POST_RENDER runs
@@ -25,6 +26,8 @@ bool api_entity_alive(const u8 *e, s32 type);
 int api_room_index(const u8 *e);
 void *isaaclua_heap_alloc(void *ud, void *ptr, size_t osize, size_t nsize);  // luaheap.c: Lua's own heap
 void isaaclua_heap_stats(size_t *chunks, size_t *used);
+void isaaclua_heap_tick(bool room);  // once per game update: chunks taken ahead
+int isaaclua_heap_late_write(void **at, uint64_t *value, uint32_t *age);  // the game wrote into one that waited
 extern u8 isaaclua_lua_heap;  // isaaclua.ini lua_heap
 int api_ent_field(lua_State *L);  // api.c: core.ent_field
 int api_ent_last(lua_State *L);   // api.c: core.ent_last

@@ -14,6 +14,7 @@
   env.wait = function(n) for _ = 1, n or 1 do coroutine.yield() end end
   env.press = function(button, frames) C.remote_press(button, frames or 6) end
   env.errors = function() return C.remote_log and C.remote_log() or "" end
+  env.prints = function() return C.remote_mod_log and C.remote_mod_log() or "" end  -- what mods wrote last
   env.frame = function() return Isaac.GetFrameCount() end
   env.C = C
   -- shot(): what is on screen, as the chunk's answer ("IMG <w> <h>" and base64 RGB; tools/shot.py makes a PNG)
