@@ -41,6 +41,7 @@ typedef struct { _Alignas(16) u8 raw[64]; } ColorStorage;  /* KAGE::Graphics::Co
 #define kAnm_Rotation 0xe4        /* float (ANM2::Reset: 0) */
 #define kAnm_FlipX 0x140          /* bool, FlipY at +0x141 (ANM2::Reset clears both) */
 #define kAnm_Speed 0x144          /* float PlaybackSpeed (ANM2::Reset: 1) */
+#define kAnm_Size 0x180            /* room for one (the engine keeps them 0x158 apart) */
 #define kAnm_ColorMod 0xe8        /* tint[4], colorize[4], offset[3] */
 /* Entity */
 #define kEnt_Type 0x38
@@ -118,6 +119,7 @@ typedef struct {
     bool (*has_collectible)(const void *p, int id, bool ignore_modifiers);
     bool (*has_trinket)(const void *p, int id, bool ignore_modifiers);
     void (*add_trinket)(void *p, int id, bool first_time);
+    int (*num_collectible_held)(const void *p, int id, bool ignore_modifiers);
     void (*use_active_item)(void *p, int id, u32 flags, int slot, int var_data);
     void (*evaluate_items)(void *p);
     /* Room / ItemConfig */

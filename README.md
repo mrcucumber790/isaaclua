@@ -7,24 +7,27 @@ adds Lua 5.3 (the same version as on PC) to the game and rebuilds the PC modding
 game's own code. PC mods (`main.lua`, `RegisterMod`, `mod:AddCallback(...)`, `resources/`, `content/`)
 are loaded as they are, without changing their files.
 
-Current version: **1.0.7**.
+Found a bug, or have an idea? [Tell me here](https://github.com/mrcucumber790/isaaclua/issues/new/choose).
+
+Current version: **1.0.118**.
 
 ## What works
 
 - **Callbacks:** every PC callback (`ModCallbacks`) is called, with the same filters and return values as on PC.
-- **API:** 1474 of the 1498 PC API names from IsaacDocs: `Isaac`, `Game`, `Level`, `Room`, all entity and
+- **API:** 1484 of the 1498 PC API names from IsaacDocs: `Isaac`, `Game`, `Level`, `Room`, all entity and
   grid classes, `ItemPool`, `ItemConfig`, `Sprite`, `Font`, `SFXManager`, `MusicManager`, `HUD`, `Input`,
   `Options`, `RNG`, `Vector`, `Color` and others. The missing names are listed in
   [coverage/api_coverage.md](coverage/api_coverage.md).
 - **Mod files:** `resources/` (sprites, animations, sounds, music, fonts) and `content/` (`items.xml`,
   `entities2.xml`, `players.xml`, `itempools.xml`, `pocketitems.xml`, `music.xml`, `sounds.xml`,
-  `costumes2.xml`, `challenges.xml`).
+  `costumes2.xml`, `challenges.xml`, `shaders.xml`).
 - **Mod save data:** `SaveData` / `LoadData`, stored in the game's own save.
 - **Load order:** the same as on PC (by mod name).
 - **Mods menu:** turn mods on and off from the main menu.
 - **On-screen keyboard:** for mods that read keys. Press + and − together.
 - **Touchscreen as the mouse.**
-- **Debug console.**
+- **Debug console:** the PC one, with its commands, colours and completions. Hold + and − for half a second. The game is paused while it is open.
+- **Daily runs** without Nintendo's servers: the game works out the day's run from the date. Scores are not sent anywhere.
 
 Mods checked on a Switch include External Item Descriptions, Mod Config Menu, Enhanced Boss Bars,
 Minimap API, StageAPI, Epiphany, Fiend Folio, Animated Items, Da Rules and GoodTrip.
@@ -38,7 +41,7 @@ other build of the game the plugin turns itself off.
 2. Copy the `atmosphere/` folder from the zip to the root of the SD card.
 3. Put PC mods into `sd:/atmosphere/contents/010021C000B6A000/romfs/mods/`, one folder per mod, exactly
    as in the PC `mods` folder. You can take them from your PC game or from the Steam Workshop.
-4. Start the game. In a run, a line at the top of the screen shows `isaaclua v1.0.7 (Lua 5.3.6), N mod(s) loaded`.
+4. Start the game. In a run, a line at the top of the screen shows `isaaclua v1.0.118 (Lua 5.3.6), N mod(s) loaded`.
 
 To turn a mod off, put an empty `disable.it` file in its folder, or use the Mods menu.
 
@@ -55,47 +58,58 @@ The game still runs natively; this is not the PC game. The changes are taken fro
 executable and data files and checked against the wiki. The full list, with what is done, is
 `REPPLUS_CHANGES.ru.md` in the zip (in Russian).
 
-### Installing the Repentance+ build
+### Making your own Repentance+ build
 
-The zip has no files of the game itself (new sounds, sprites, animations and a font). You take them from
-your own PC copy of Repentance+:
+The zip has no sprites, sounds, animations, rooms or fonts of Repentance+. You add them from your own PC copy
+of the game, once per release.
 
-1. On a PC with Repentance+, run the game's own extractor:
+**Which game files you need:** Repentance+ for PC (Steam), version **1.9.7.22**, build J527, from 24 December 2026.
+On 24 December 2026 this was still the newest version on Steam. The version is shown on the game's title screen. Files of Repentance without the plus (1.7.9b) do not work.
+
+1. On a PC with Repentance+, run the game's own extractor and wait until it finishes:
    `<Steam>/steamapps/common/The Binding of Isaac Rebirth/tools/ResourceExtractor/ResourceExtractor.exe`.
-   It writes the game's files to `<game folder>/extracted_resources`.
-2. Unpack the zip and run (Python 3; Pillow is needed for the My Stuff font: `pip install pillow`):
-   `python3 get_assets/get_assets.py <game folder>/extracted_resources atmosphere/contents/010021C000B6A000/romfs/mods/isaac-repplus`
-   It copies about 230 files into the mod and checks each one against the version the mod was tested with.
-   The script runs on any device with Python, including an iPhone or iPad (a-Shell), once the extracted
-   files are copied there.
-3. Copy `atmosphere/` to the root of the SD card.
+   It writes the files to `extracted_resources` (or to `resources`) in the game folder. The script looks in both.
+2. Install [Python 3](https://www.python.org/downloads/) and Pillow (`pip install pillow`; it is needed for two fonts).
+3. Unpack `isaaclua_v<version>-repplus.zip` and run in its folder:
 
-Without step 2 the REP+ changes still work, but the new sprites, sounds and the My Stuff page font are missing (not checked on a Switch yet).
+   ```
+   python3 get_assets/get_assets.py "<game folder>"
+   ```
+
+   On Windows, type `py` instead of `python3`. If the game is in a usual Steam folder, you can leave the path out.
+   The script shows your game's version, copies 843 files into the mod and compares each one with the tested version.
+   `different version` lines mean your files are newer or older than 1.9.7.22: the build may still work, but it was
+   not tested. The last line must say `0 missing, font done`.
+4. Copy `atmosphere/` to the root of the SD card.
+
+Do not skip step 3: without it rooms, sprites and sounds of Repentance+ are missing, and the mod was not tested that way.
+The script also runs on an iPhone or iPad (a-Shell), once the extracted files are copied there.
 To go back to plain Repentance, turn `isaac-repplus` off in the Mods menu and restart the game.
 
 ### Done
 
-- Item, trinket, card, pill and character data from Repentance+: quality, charges, prices, tags,
-  transformations, all item pools.
-- Almost all item, trinket, boss and enemy changes from the Repentance+ executable and from the
-  1.9.7.4–1.9.7.17 patch notes (for example Abyss locusts by item quality, Poker Chip, Boss Rush waves,
-  The Beast, Hush, Delirium, Mega Fatty, Lil Portal, Modeling Clay).
-- Final boss armor, REP+ boss animations, about 2/3 of the new sounds.
+- Items, trinkets, cards, pills and characters: quality, charges, prices, tags, transformations, all item pools,
+  and the behaviour changes from the Repentance+ executable and the patch notes up to 1.9.7.22.
+- Bosses and enemies: new attack rules, animations, final boss armor.
+- Rooms: the new and changed Repentance+ room layouts.
+- Abyss locusts with their own effects, and devil deals paid on spikes.
+- Local co-op: Revive Machine, ghosts that pick things up, extra items for other players, new co-op babies, the boss
+  intro with all players, the SINS sheet at the end of a run.
+- Look and sound: 248 new sounds, hearts, map and status icons, the pause menu, the logo, 14 new hairstyles of Eden.
 - The My Stuff pause page with item descriptions and pool icons.
+- The Repentance+ daily run for the day's date. As in Repentance+, it is under ONLINE in the main menu.
+- The two special days: the Christmas daily (every 25 December) and the crime daily of 19 November 2026. To play one on
+  another day, put `daily_date = 20261225` or `daily_date = 20261119` in `isaaclua.ini`.
 - The Repentance+ Lua API additions for mods (`REPENTANCE_PLUS`, `FontRenderSettings`, `Font:DrawString`
   with settings, `...WithSource` functions).
-- Room layouts: the Switch game already has the Repentance+ rooms.
 
 ### Not done
 
-- Repentance+ cosmetics: redrawn hearts, boss intro screens, Deeds, the new HUD, the compact pause menu.
-- Online play.
-- Some always-on Abyss locust traits (double locusts from Incubus/2020/Diplopia, Mom's Knife, Telekinesis, beggar locusts); locust damage and on-hit special effects work.
-- Camillo Jr. changes.
-- Small bug fixes from the patch notes: Epiphora when changing direction, Brimstone + Gello, Parasite +
-  Tech X, Monstro's Lung, Echo Chamber after continuing a run, the Lemegeton limit, Dead Bird, Glitched
-  Crown and chests.
-- About a third of the new sounds.
+- Online play and everything that exists only there: lobbies, chat, emotes, Deathmatch. The ONLINE menu opens the daily run
+  and the options; its three match entries are greyed out.
+- The Repentance+ death screen layout: it does not fit the Switch game's code.
+- The Mom's Knife Abyss locust is simplified: a drawn knife that hits at its tip.
+- My Stuff descriptions are in English only.
 
 ## Settings
 
@@ -104,25 +118,30 @@ Settings live in `romfs/isaaclua.ini`. Every option is described inside the file
 | Setting | What it does |
 |---|---|
 | `language = ru` | The language mods see. By default it is the game's language. |
-| `pc_screen = 0` | Turns off the PC screen mode, so mods see the real 426x240 screen. |
+| `pc_screen = 1` | Mods see PC's 480x270 screen and their drawing is shrunk by about 11% to fit. Off by default: mods see the real 426x240 screen and draw at the game's size. |
 | `errors = 1` | Shows mod errors and warnings at the top of the screen. They are off by default and always go to `errors.log`. |
+| `game_speed_fix = 0` | Turns off the fix that keeps the game at normal speed when FPS drops (the original game runs too fast at 40–50 FPS). |
+| `gpu_overlap = 0` | The CPU waits for the graphics chip after the room is drawn, as in the original game. By default it works on the HUD and mods meanwhile, which gives more FPS. |
+| `triple_buffer = 0` | Two pictures for the screen, as in the original game. By default there are three, so a frame that is a little late no longer halves the FPS. |
+| `lua_heap = 0` | Lua takes memory from the shared heap block by block, as before 1.0.9, instead of in its own 1 MB chunks. |
+| `daily_date = 20261225` | With the Repentance+ mod, the daily run of this date instead of today's (YYYYMMDD). |
 | `perf = 1` | Shows FPS, Lua time and the slowest mods at the bottom of the screen. |
+| `mod_shaders = 0` | Mods' screen shaders are not drawn; only their callbacks run. |
 | `menu_scale = 0.9` | The size of Mod Config Menu. |
 | `keyboard = PLUS+MINUS` | The buttons that open the on-screen keyboard. |
 | `L3 = F1` | Binds a pad button to a keyboard key. |
 
 ## Known problems
 
-- **Not every PC mod works.** About 24 API names are missing, and mods that need REPENTOGON (not the
+- **Not every PC mod works.** About 14 API names are missing, and mods that need REPENTOGON (not the
   standard API) don't work.
-- **No shaders on Switch.** `MC_GET_SHADER_PARAMS` still runs, because mods draw HUD from it, but shader
-  effects are not shown.
-- **Smaller screen.** The Switch screen is 426x240, not 480x270. By default mods see a 480x270 screen,
-  and what they draw is shrunk by about 11% to fit (`pc_screen`). This puts HUDs made for PC where they
-  are on PC. Mod text and sprites look slightly smaller than on PC, and so do mod sprites drawn over the
-  game world.
-- **Speed.** Big mods are slower than on PC. Fiend Folio runs at 16–30 FPS. Stats+ alone caps the game at
-  about 30 FPS. With an average set of mods, the game holds 60 FPS.
+- **Mod shaders are new.** The loader rewrites a mod's `content/shaders.xml` for the Switch's compiler. A shader
+  it can't rewrite is not drawn (`errors.log` says why), its `MC_GET_SHADER_PARAMS` still runs.
+- **Smaller screen.** The Switch screen is 426x240, not 480x270. Mods see the real screen size and draw at
+  the game's own size, as on PC with a small window. A mod that writes HUD positions for 480x270 by hand
+  can draw past the right or bottom edge; `pc_screen = 1` fits such a mod (its drawing is then ~11% smaller).
+- **Speed.** Big mods are slower than on PC, see [Mods with known problems](#mods-with-known-problems). With an
+  average set of mods, the game holds 60 FPS.
 - **Memory and file count.**
   - Mods get up to 512 MB of memory. A very large set of mods at once (~200) can crash when a
     run starts.
@@ -133,15 +152,34 @@ Settings live in `romfs/isaaclua.ini`. Every option is described inside the file
 - **`errors.log` is rewritten at every launch.** It is the log of mod errors, kept in the game's save.
   Back it up right after a problem.
 
-## Reporting a problem
+## Mods with known problems
 
-Open an issue with the [bug report form](https://github.com/mrcucumber790/isaaclua/issues/new/choose).
-It lists what to attach:
+Do not expect these to work as on PC:
 
-- your mod list;
+| Mod | What happens |
+|---|---|
+| Mods that need REPENTOGON | They don't work: the loader has only the standard API. Mods that only use it when it is there are fine. |
+| Fiend Folio | It runs, but slowly: 16–30 FPS in a room with many enemies. It needs StageAPI and has over 10,000 files, so with many other mods the game can hang at boot. |
+| Epiphany, Samael and StageAPI together | They run, but with 39 more mods the game drops to 5–8 FPS on later floors. Epiphany takes most of the time. Epiphany and Samael also log a few Lua errors of their own. |
+| Stats+ | It works, but caps the game at about 30 FPS, even alone. |
+| Andromeda | It runs, but the Nix familiar gives Lua errors. |
+| unintrusive pause menu | Use it only with the Repentance+ build: it is made for the Repentance+ pause menu. |
+
+A mod that is not listed is not promised to work: most Workshop mods were never tried on a Switch.
+
+## Feedback
+
+[Open an issue](https://github.com/mrcucumber790/isaaclua/issues/new/choose) and pick a form (you need a GitHub
+account; English or Russian):
+
+- **Bug report:** a crash, an error, or a mod that does not work.
+- **Feedback or idea:** a mod that works well, a question, a wish.
+
+For a bug, the form asks for your mod list and these files:
+
 - `errors.log` from a JKSV backup of the game's save;
 - the newest crash report from `sd:/atmosphere/crash_reports/`;
-- a screenshot of the error.
+- a screenshot or video of the problem.
 
 ## Building
 
@@ -159,5 +197,5 @@ Layout:
 - `src/prelude.lua`, `src/api*.lua`: the PC API in Lua.
 - `src/native.c`: calls into the game for Lua.
 - `src/modfs.c`: mod files.
-- `src/keyboard.c`: on-screen keyboard.
+- `src/keyboard.c`: on-screen keyboard. `src/console.lua`: debug console.
 - `lua/`: Lua 5.3.6.

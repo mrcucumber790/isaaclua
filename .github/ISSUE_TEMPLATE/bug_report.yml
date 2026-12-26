@@ -1,6 +1,6 @@
 name: Проблема / Bug report
 description: Игра вылетает, мод не работает, ошибка на экране / Crash, a mod does not work, an error on screen
-title: "[1.0.x] <мод>: <что случилось>"
+title: "[версия / version] мод / mod: что случилось / what happened"
 labels: [bug]
 body:
   - type: markdown
@@ -12,15 +12,27 @@ body:
     id: version
     attributes:
       label: Версия isaaclua / isaaclua version
-      description: Строка вверху экрана в забеге, например `isaaclua v1.0.0 (Lua 5.3.6), 12 mod(s) loaded` / the line at the top of the screen in a run
-      placeholder: isaaclua v1.0.0, 12 mod(s) loaded
+      description: Строка вверху экрана в забеге, например `isaaclua v1.0.118 (Lua 5.3.6), 12 mod(s) loaded` / the line at the top of the screen in a run
+      placeholder: isaaclua v1.0.118, 12 mod(s) loaded
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: Какой архив стоит / Which download you use
+      options:
+        - Только загрузчик / The loader only (isaaclua_v….zip)
+        - С Repentance+, файлы игры добавлены скриптом get_assets / With Repentance+, get_assets was run
+        - С Repentance+, без get_assets / With Repentance+, without get_assets
+        - С Repentance+, но мод isaac-repplus выключен / With Repentance+, but isaac-repplus is off
     validations:
       required: true
   - type: input
     id: system
     attributes:
       label: Прошивка Switch и Atmosphere / Switch firmware and Atmosphere
-      placeholder: "FW 19.0.1, Atmosphere 1.8.0"
+      description: В доке или в руках? Есть ли разгон (sys-clk, Horizon OC) / Docked or handheld? Any overclock (sys-clk, Horizon OC)?
+      placeholder: "FW 19.0.1, Atmosphere 1.8.0, handheld, no overclock"
     validations:
       required: true
   - type: dropdown
@@ -30,8 +42,10 @@ body:
       options:
         - Игра вылетает (ошибка Atmosphere / чёрный экран) / The game crashes
         - Игра зависает / The game hangs
-        - Ошибка красным вверху экрана / A red error at the top of the screen
+        - Ошибка вверху экрана или в errors.log / An error at the top of the screen or in errors.log
         - Мод работает не так, как на ПК / A mod behaves differently from PC
+        - Что-то в Repentance+ не так, как на ПК / Something in Repentance+ differs from PC
+        - Не получается собрать Repentance+ (get_assets) / get_assets does not work
         - Тормозит / It is slow
         - Другое / Something else
     validations:
@@ -82,8 +96,8 @@ body:
     attributes:
       label: Скриншоты, видео, isaaclua.ini / Screenshots, video, isaaclua.ini
       description: |
-        Снимок экрана (кнопка захвата, потом из альбома) с ошибкой вверху, видео проблемы. Если менял `romfs/isaaclua.ini`, приложи его. Для тормозов: поставь `perf = 1` в `isaaclua.ini` и сделай снимок строки внизу экрана.
-        A screenshot of the error, a video. Your isaaclua.ini if you changed it. For slowdowns: set `perf = 1` in isaaclua.ini and screenshot the line at the bottom.
+        Снимок экрана (кнопка захвата, потом из альбома), видео проблемы. Ошибки модов на экране по умолчанию скрыты: чтобы увидеть их, поставь `errors = 1` в `romfs/isaaclua.ini`. Если не работает get_assets, вставь весь его вывод. Если менял `romfs/isaaclua.ini`, приложи его. Для тормозов: поставь `perf = 1` в `isaaclua.ini` и сделай снимок строки внизу экрана.
+        A screenshot, a video. Mod errors are hidden on screen by default: set `errors = 1` in romfs/isaaclua.ini to see them. If get_assets fails, paste its whole output. Your isaaclua.ini if you changed it. For slowdowns: set `perf = 1` in isaaclua.ini and screenshot the line at the bottom.
     validations:
       required: false
   - type: checkboxes

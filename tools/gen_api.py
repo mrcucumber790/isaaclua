@@ -146,7 +146,8 @@ for cls, names in sorted(by_cls.items()):
                 argn = [p[1].lower() + '_' for p in ps]
                 conv = []
                 for (pt, pn, dflt), k, a in zip(ps, ck, argn):
-                    if dflt and dflt != 'nil': conv.append('if %s == nil then %s = %s end' % (a, a, dflt))
+                    if dflt and dflt != 'nil' and k != 'b': conv.append('%s = %s or %s' % (a, a, dflt))  # as PC's main.lua: false = default too
+                    elif dflt and dflt != 'nil': conv.append('if %s == nil then %s = %s end' % (a, a, dflt))
                     elif k == 'i' or k == 'u': conv.append('%s = %s or 0' % (a, a))
                     elif k == 'f': conv.append('%s = %s or 0' % (a, a))
                     elif k in 'Vv': conv.append('%s = %s or Vector(0, 0)' % (a, a))

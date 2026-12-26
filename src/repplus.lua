@@ -7,7 +7,7 @@
 -- repplus_data.lua (tools/gen_data.py), read once and dropped. Turning the mod off in the Mods menu
 -- turns all of this off. Full change list and status: isaac-repplus/CHANGES.md.
 (function()
-  local VERSION = "0.6.115"
+  local VERSION = "0.6.117"
   REPPLUS_VERSION = VERSION
   local DIR, NAME = "rom:/mods/isaac-repplus/", "isaac-repplus"
   local LAST_VANILLA = 732
@@ -316,19 +316,29 @@
     if not enabled() then state = "off"; return end
     -- native call-site hooks (src/repplus_hooks.inc): REP+ changes inside EvaluateItems
     if C.repplus then C.repplus(true) end
+    if C.repplus_quest then  -- the only items a co-op ghost still has (REP+ HasCollectible 0x778b5f)
+      for id = 1, 732 do
+        local it = Isaac.GetItemConfig():GetCollectible(id)
+        if it and rawget(it, "_p") and peek(it._p, TAG_OFF, "i64") & ItemConfig.TAG_QUEST ~= 0 then C.repplus_quest(id) end
+      end
+    end
     local err
     data, err = load_data()
     if not data then state = "off"; C.log("isaac-repplus " .. VERSION .. ": " .. tostring(err)); return end
     state = "ready"
     C.log("isaac-repplus " .. VERSION .. ": " .. apply_items())
     C.log("isaac-repplus " .. VERSION .. ": " .. apply_config())
+    -- Tooth and Nail's statue (null costume 59) over every other costume: 1.9.7.22 costumes2.xml, priority 51 -> 100
+    local tn = Isaac.GetItemConfig():GetNullItem(59)
+    local tp = tn and rawget(tn, "_p")
+    if tp and tn.Costume.Priority == 51 then poke(tp, 0xa0, "i32", 100) end
     data.items = nil  -- only the pools are needed again (every new run)
   end
   local pools_logged = false
   REPPLUS_START, REPPLUS_POOLS = start, apply_pools  -- host test
   local mod = {Name = NAME}
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_GAME_STARTED, -10000, function(_, continued)
-    start()
+    start()  -- done in the main menu already (_isaaclua_mods_widget), unless its paper is not drawn
     if state ~= "ready" then return end
     local s = apply_pools(continued)
     if not pools_logged then
@@ -351,6 +361,184 @@
     if state ~= "ready" or continued then return end
     for i = 0, Game():GetNumPlayers() - 1 do give_start(Isaac.GetPlayer(i)) end
   end)
+  -- Clicker (482): in REP+ those passives belong to the character (HasCollectible asks the type, 0x771570; also
+  -- The Lost's Holy Mantle and Lazarus' Anemic once unlocked, achievements 250 and 331), so a new character comes
+  -- with its own and the old one's are gone. Here they are real items: swapped on the update after the use.
+  function mod.clicker()
+    local INNATE = {[8] = {214, 331}, [10] = {313, 250}, [11] = {214, 331}}
+    local unlocked_fn = C.sym("_ZNK15IsaacRepentance18PersistentGameData8UnlockedENS_12eAchievementE")
+    local function innate(t)
+      local r, x = {}, INNATE[t]
+      if x then
+        local m = C.managerptr()
+        if m and unlocked_fn and C.call(unlocked_fn, "bpi", offset(m, 0x18), x[2]) then r[x[1]] = true end
+      elseif t == 13 then r[360], r[412] = true, true
+      else
+        for _, id in ipairs(START_ITEMS[t] or {}) do r[id] = true end
+      end
+      return r
+    end
+    local before, todo = {}, {}
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_USE_ITEM, 10000, function(_, _, _, p)
+      if state ~= "ready" or not p then return end
+      local t, had = p:GetPlayerType(), {}
+      for id in pairs(innate(t)) do had[id] = p:GetCollectibleNum(id, true) end
+      before[GetPtrHash(p)] = {t, had}
+    end, 482)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_ITEM, 10000, function(_, _, _, p)
+      local b = p and before[GetPtrHash(p)]
+      if not b then return end
+      before[GetPtrHash(p)] = nil
+      local new = p:GetPlayerType()
+      if new == b[1] then return end
+      local now = innate(new)
+      for id, n in pairs(b[2]) do  -- the use itself may have taken it as the newest item
+        if not now[id] and n > 0 and p:GetCollectibleNum(id, true) == n then todo[#todo + 1] = {p, id, false, new} end
+      end
+      for id in pairs(now) do
+        if not b[2][id] then todo[#todo + 1] = {p, id, true, new} end
+      end
+    end, 482)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_GAME_STARTED, -10000, function() before, todo = {}, {} end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, function()
+      if #todo == 0 then return end
+      local list = todo
+      todo = {}
+      for _, e in ipairs(list) do
+        local p, id = e[1], e[2]
+        if p:Exists() and p:GetPlayerType() == e[4] then
+          local act = e[3] and id == 584 and p:GetActiveItem(0) or 0
+          if not e[3] then p:RemoveCollectible(id)
+          elseif act > 0 and act ~= 584 then
+            -- an active item: the held one is taken up again after the book, which joins them as a pickup does
+            local charge = p:GetActiveCharge(0) + p:GetBatteryCharge(0)
+            p:RemoveCollectible(act)
+            p:AddCollectible(id, 0, false)
+            p:AddCollectible(act, charge, false)
+          else p:AddCollectible(id, 0, false) end
+        end
+      end
+    end)
+  end
+  mod.clicker()
+  -- Kid's Drawing (trinket 169) counts toward Guppy once more with Mom's Box (439), REP+ 1.9.7.22: on picking the
+  -- trinket up 0x7bc62d (1, golden 2, +1 with the box), on getting or losing the box while holding it 0x76f7aa / 0x79eeb5.
+  -- The 1 / 2 is the game's own (Switch TriggerTrinketAdded 0x2a2728, TriggerTrinketRemoved 0x2a2558).
+  do
+    local inc = C.sym("_ZN15IsaacRepentance13Entity_Player29increment_player_form_counterENS_11ePlayerFormEi")
+    local held = {}
+    local function both(p) return p:HasTrinket(169, false) and p:HasCollectible(439, true) end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_GAME_STARTED, 10000, function(_, continued)
+      held = {}
+      if continued then  -- the saved counter already has it
+        for i = 0, Game():GetNumPlayers() - 1 do
+          local p = Isaac.GetPlayer(i)
+          held[GetPtrHash(p)] = both(p)
+        end
+      end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PEFFECT_UPDATE, 10000, function(_, p)
+      if state ~= "ready" or not inc then return end
+      local h, k = both(p), GetPtrHash(p)
+      if h == (held[k] or false) then return end
+      held[k] = h
+      local ep = C.ptr(p)
+      if ep then C.call(inc, "_pii", ep, PlayerForm.PLAYERFORM_GUPPY, h and 1 or -1) end
+    end)
+  end
+  -- Perfection (trinket 145) lying on the floor also vanishes when its owner is hit, REP+ 1.9.7.22: dropping it sets game
+  -- state flag 53 (0x77fd64), a hit that costs the held one sets flag 54 then (TakeDamage 0x78307a; Switch: the
+  -- GetTrinketMultiplier(145) call at 0x2a5930, repplus_hooks.inc), and a Perfection on the floor that sees flag 54 goes
+  -- with the poof of the held one and clears it (Entity_Pickup::Update 0x6f1fd2, 0x616980).
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PICKUP_INIT, -10000, function(_, pk)
+    if state == "ready" and pk.SubType == 145 and pk.SpawnerType == EntityType.ENTITY_PLAYER then Game():SetStateFlag(53, true) end
+  end, 350)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PICKUP_UPDATE, -10000, function(_, pk)
+    if state ~= "ready" or pk.SubType ~= 145 or not Game():GetStateFlag(54) then return end
+    Game():SetStateFlag(54, false)
+    local e = Isaac.Spawn(1000, 15, 100, pk.Position, RandomVector() * (4 + 6 * math.random()), nil)
+    local sp = e:GetSprite()
+    sp:Load("gfx/005.350_Trinket.anm2", false)
+    sp:ReplaceSpritesheet(0, Isaac.GetItemConfig():GetTrinket(145).GfxFileName)
+    sp:LoadGraphics()
+    sp:Play("Appear", true)
+    sp:SetFrame(5)  -- REP+ "QuickAppear": the same without its first 5 frames
+    e.Friction = 0.8
+    e:Update()
+    pk:Remove()
+  end, 350)
+  -- Zodiac (392) shows which sign it is, REP+ 1.9.7.22: Zodiac Icon (1000.206) over the head on the pickup (0x7d6710) and on
+  -- each new floor (0x7b48cc). It follows the player with the offset and the sprite scale (0x61013b) and starts "Display"
+  -- (90 frames) once the player can be controlled and is visible again (0x50eef0, 0x7b9dd0).
+  do
+    local var
+    local had = {}  -- GetPtrHash(player) -> how many Zodiacs
+    local function icon(p)
+      var = var or Isaac.GetEntityVariantByName("Zodiac Icon")
+      local id = p:GetZodiacEffect()
+      local cfg = id > 0 and Isaac.GetItemConfig():GetCollectible(id)
+      if var < 0 or not cfg then return end
+      local e = Isaac.Spawn(1000, var, id, p.Position, Vector.Zero, p)
+      e.Parent = p
+      e.Visible = false
+      local sp = e:GetSprite()
+      sp:ReplaceSpritesheet(0, cfg.GfxFileName)
+      sp:LoadGraphics()
+      e:Update()
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_GAME_STARTED, 10000, function(_, continued)
+      had = {}
+      for i = 0, Game():GetNumPlayers() - 1 do
+        local p = Isaac.GetPlayer(i)
+        if continued then had[GetPtrHash(p)] = p:GetCollectibleNum(392, true) end
+      end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PEFFECT_UPDATE, 10000, function(_, p)
+      if state ~= "ready" then return end
+      local n, k = p:GetCollectibleNum(392, true), GetPtrHash(p)
+      if n > (had[k] or 0) then icon(p) end
+      had[k] = n
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_LEVEL, 10000, function()
+      if state ~= "ready" then return end
+      for i = 0, Game():GetNumPlayers() - 1 do
+        local p = Isaac.GetPlayer(i)
+        if p.Variant == 0 and p:HasCollectible(392) and had[GetPtrHash(p)] then icon(p) end
+      end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_UPDATE, 10000, function(_, e)
+      if not var or e.Variant ~= var then return end
+      local p = e.Parent and e.Parent:ToPlayer()
+      if not p then e:Remove(); return end
+      e.Position, e.Velocity, e.PositionOffset, e.SpriteScale = p.Position, p.Velocity, p.PositionOffset, p.SpriteScale
+      local sp = e:GetSprite()
+      if e.State == 0 then
+        if p.Visible and p.ControlsEnabled and p.ControlsCooldown <= 0 and not Game():IsPaused() then
+          e.State, e.Visible = 1, true
+          sp:Play("Display", true)
+        end
+      elseif sp:IsFinished("Display") then
+        e:Remove()
+      end
+    end)
+  end
+  -- The Intruder (575) out of the head (null effect 55, the room's headless Isaac) with Transcendence (20), which hides
+  -- the body: 1.7.9b shows only a shadow, REP+ puts a ghost body on (AddCostume 0x75d692, its null costume 132). The
+  -- missing head is right: the spider is out of it.
+  function mod.lost_body()
+    local id
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PLAYER_UPDATE, 0, function(_, p)
+      if state ~= "ready" then return end
+      local d = p:GetData()
+      local want = p:HasCollectible(20) and p:GetEffects():HasNullEffect(55)
+      if want == (d.repplus_lost_body or false) then return end
+      id = id or Isaac.GetCostumeIdByPath("gfx/characters/n_lost_body.anm2")
+      if id < 0 then return end
+      d.repplus_lost_body = want
+      if want then p:AddNullCostume(id) else p:TryRemoveNullCostume(id) end
+    end)
+  end
+  mod.lost_body()
   -- Plan C (475), REP+ UseActiveItem 0x5be295: the death comes after 300 frames in Delirium's room (boss 70)
   -- and 345 in Mother's (88) instead of 90 (Switch Player+0x1d04, set to 90 by UseActiveItem 0x31087c)
   -- Poker Chip (76), Repentance+ (wiki; the exe's code for it is not found yet): an item of quality 0-2 that
@@ -456,13 +644,30 @@
   -- the first visit of the start room: with k vanilla kinds and a shop on the floor, the shop is one of the two
   -- with chance 2 / (k + 1) (both when k == 1), replacing a random one of the game's portals. The portal leads to
   -- the shop through SubType 1000 + its grid index (see the bedroom portal below) and is tinted green.
+  -- The engine keeps portals of SubType >= 900 when the room is left and gives them back without their colour (the
+  -- game's own three are lost, as in REP+), so ours is taken out on every later entry of the start room.
   do
     local done_level = -1
+    local function shop_index(level)
+      local rooms = level:GetRooms()
+      for i = 0, rooms.Size - 1 do
+        local d = rooms:Get(i)
+        if d and d.Data and d.Data.Type == 2 then return d.SafeGridIndex end
+      end
+      return -1
+    end
     Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, 10000, function()
       if state ~= "ready" then return end
       local g, level = Game(), Game():GetLevel()
       local room = g:GetRoom()
-      if g:IsGreedMode() or level:GetCurrentRoomIndex() ~= level:GetStartingRoomIndex() or not room:IsFirstVisit() then return end
+      if g:IsGreedMode() or level:GetCurrentRoomIndex() ~= level:GetStartingRoomIndex() then return end
+      if not room:IsFirstVisit() then
+        local sub = 1000 + shop_index(level)
+        for _, e in ipairs(Isaac.FindByType(1000, 161, -1, false, false)) do
+          if sub >= 1000 and e.SubType == sub then e:Remove() end
+        end
+        return
+      end
       local stamp = level:GetStage() * 100 + level:GetStageType()
       if done_level == stamp then return end
       done_level = stamp
@@ -474,12 +679,11 @@
         if e.SubType <= 2 then portals[#portals + 1] = e end
       end
       if #portals == 0 then return end
-      local shop, has = -1, {}
+      local shop, has = shop_index(level), {}
       local rooms = level:GetRooms()
       for i = 0, rooms.Size - 1 do
         local d = rooms:Get(i)
         local t = d and d.Data and d.Data.Type
-        if t == 2 and shop < 0 then shop = d.SafeGridIndex end
         if t then has[t] = true end
       end
       if shop < 0 then return end
@@ -802,7 +1006,7 @@
     local i = flag == CacheFlag.CACHE_FAMILIARS and pidx(p)
     local extra = i and bandages[i]
     if not extra then return end
-    local n = p:GetCollectibleNum(207) + p:GetEffects():GetCollectibleEffectNum(207) + extra
+    local n = p:GetCollectibleNum(207, true) + p:GetEffects():GetCollectibleEffectNum(207) + extra
     local rng, item = p:GetCollectibleRNG(207), Isaac.GetItemConfig():GetCollectible(207)
     for k = 1, 3 do p:CheckFamiliar(68 + k, n % 4 == k and 1 or 0, rng, item) end
     p:CheckFamiliar(72, n // 4, rng, item)
@@ -829,29 +1033,62 @@
   -- Wooden Cross (trinket 121), REP+ trinket added/removed 0x7adc27 / 0x7adeef with 0x7db420 / 0x7db4e0: picking it
   -- up gives a shield per trinket level up to 2 (golden or Mom's Box) instead of always 1 (1.7.9b: one Holy
   -- Mantle effect 313 per pickup, checked on the console), and losing it takes back the unused ones.
+  -- REP+ 1.9.7.19 ("Wooden Cross infinite mantles"): Player+0x1eec keeps the shields given (high nibble) and used
+  -- (low nibble) on this floor; 1.9.7.20 sync 0x7e3620 gives on pickup only want - used (0x7afb80 resets it per
+  -- floor), so dropping and picking the cross up again no longer brings a used shield back.
   local cross = {}
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PEFFECT_UPDATE, -10000, function(_, p)
     if state ~= "ready" or p.Variant ~= 0 then return end
-    local h, c = GetPtrHash(p), nil
-    c = cross[h]
-    local has, fx = p:HasTrinket(121, false), p:GetEffects()
-    local n = fx:GetCollectibleEffectNum(313)
-    if has and not c then
-      local want = math.min(p:GetTrinketMultiplier(121), 2)
-      if want == 2 then fx:AddCollectibleEffect(313, false); n = n + 1 end
-      cross[h] = {left = want, n = n}
-    elseif has then
-      if n < c.n then c.left = math.max(0, c.left - (c.n - n)) end
-      c.n = n
-    elseif c then
-      -- 1.7.9b already took one back
-      if c.left >= 2 and n > 0 then fx:RemoveCollectibleEffect(313, 1) end
-      cross[h] = nil
+    local h, fx = GetPtrHash(p), p:GetEffects()
+    local n, has = fx:GetCollectibleEffectNum(313), p:HasTrinket(121, false)
+    local c = cross[h]
+    local room = Game():GetLevel():GetCurrentRoomIndex()
+    if not c then
+      -- first sight (run start, continue). A cross held already keeps the shields the other sources do not explain;
+      -- without one the count starts here, so a later pickup is not credited with Holy Mantle's shield.
+      local others = (p:HasCollectible(313, false) and 1 or 0) + (fx:HasNullEffect(46) and 1 or 0)
+      c = {used = 0, held = has, left = has and math.max(0, math.min(n - others, 2)) or 0, n = n, room = room}
+      cross[h] = c
+      if not has then return end
     end
+    local want = has and math.min(p:GetTrinketMultiplier(121), 2) or 0
+    if c.newlevel then
+      c.newlevel, c.used = nil, 0
+      if has then
+        if n > c.n and want == 2 then fx:AddCollectibleEffect(313, false); n = n + 1 end
+        c.left = math.min(n, want)
+      end
+    elseif has and not c.held then
+      local allow, got = math.max(0, want - c.used), math.max(0, math.min(n - c.n, 1))  -- the game's own one
+      if allow > got then
+        for _ = 1, allow - got do fx:AddCollectibleEffect(313, false) end
+      elseif allow < got then
+        fx:RemoveCollectibleEffect(313, got - allow)
+      end
+      c.left, n = allow, fx:GetCollectibleEffectNum(313)
+    elseif has then
+      -- a new room resets the per-room shields, and the player is updated once in it before MC_POST_NEW_ROOM: that
+      -- drop is no spent Wooden Cross (cross + mantle + card gave 2 shields instead of 3, console 2026-12-24)
+      if n < c.n and room == c.room then
+        local d = math.min(c.left, c.n - n)
+        c.left, c.used = c.left - d, c.used + d
+      end
+    elseif c.held then
+      -- 1.7.9b takes one back whether it was used or not: leave exactly the unused ones taken
+      local took = math.max(0, c.n - n)
+      if c.left > took then
+        fx:RemoveCollectibleEffect(313, c.left - took)
+      elseif c.left < took then
+        for _ = 1, took - c.left do fx:AddCollectibleEffect(313, false) end
+      end
+      c.left, n = 0, fx:GetCollectibleEffectNum(313)
+    end
+    c.held, c.n, c.room = has, n, room
   end)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_LEVEL, -10000, function()
-    for _, c in pairs(cross) do c.left, c.n = 2, math.huge end
+    for _, c in pairs(cross) do c.newlevel = true end
   end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_GAME_STARTED, -10000, function() cross = {} end)
   -- Holy Card (card 51, null effect 46) under other holy shields, REP+ TakeDamage 0x77446e..0x7744e9: a blocked
   -- hit takes one Holy Mantle effect 313 and spends the sources in the order Wooden Cross, Blanket, Holy Mantle
   -- item, Holy Card, so the card's marker 46 (which gives the shield back in every new room) is dropped only by
@@ -896,11 +1133,12 @@
     elseif n > st.n then
       local cardpos
       for i, v in ipairs(st.src) do if v == "HolyMantleHolyCard" then cardpos = i end end
-      local c = cross[h]
       for _ = 1, n - st.n do
         if card and not st.card and not cardpos then
           st.src[#st.src + 1] = "HolyMantleHolyCard"; cardpos = #st.src
-        elseif c and p:HasTrinket(121, false) and not st.wc then
+        -- (not cross[h]: the Wooden Cross callback below runs after this one, so on the pickup frame it is not
+        -- there yet and the console showed the plain Holy Mantle icon until the next room, 2026-12-21)
+        elseif p:HasTrinket(121, false) and not st.wc then
           table.insert(st.src, 1, "HolyMantleWoodenCross"); if cardpos then cardpos = cardpos + 1 end
         else
           table.insert(st.src, cardpos or #st.src + 1, "HolyMantle"); if cardpos then cardpos = cardpos + 1 end
@@ -909,23 +1147,47 @@
     end
     st.n, st.card, st.wc = n, card, p:HasTrinket(121, false)
   end)
+  -- Holy shields stack in REP+ (patch 1.9.7.13, Egor 2026-12-21: on the Switch they did not): every source gives
+  -- its own Holy Mantle effect 313 when a room starts. 1.7.9b's room start gives the Holy Mantle item's shield only
+  -- while the player has no 313 effect at all, so a Holy Card or Wooden Cross shield swallowed it. On a room's
+  -- first update the shields are topped up to one per source: unused Wooden Cross ones, Blanket in a boss room,
+  -- the Holy Mantle item, an unspent Holy Card (marker 46). Never taken away.
+  local holy_room = {}
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function() holy_room = {} end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PEFFECT_UPDATE, -10002, function(_, p)
+    if state ~= "ready" or p:IsCoopGhost() then return end
+    local h = GetPtrHash(p)
+    if holy_room[h] then return end
+    holy_room[h] = true
+    local fx = p:GetEffects()
+    local want, c = 0, cross[h]
+    if c and c.held then want = want + math.min(c.left or 0, 2) end
+    if p:HasCollectible(535, false) and Game():GetRoom():GetType() == RoomType.ROOM_BOSS then want = want + 1 end
+    if p:HasCollectible(313, false) then want = want + 1 end
+    if fx:HasNullEffect(46) then want = want + 1 end
+    local n = fx:GetCollectibleEffectNum(313)
+    for _ = n + 1, want do fx:AddCollectibleEffect(313, false) end
+  end)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function() holy = {} end)
   local holy_spr
   _G.REPPLUS_HOLY_POS = _G.REPPLUS_HOLY_POS or {48, 12, 12, 10}
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_RENDER, 10000, function()
     if state ~= "ready" or not rawget(_G, "Game") or not Isaac.GetPlayer then return end
     local p = Isaac.GetPlayer(0)
+    -- the game's own single Holy Mantle icon is hidden for this player (repplus_hooks.inc RP_SITE_HOLY_ICON):
+    -- the icons are drawn only here, so the native one never shows next to them (Egor 2026-12-21)
+    if C.repplus then C.repplus(nil, p and C.ptr(p) or nil) end
     if not p or not Game():GetHUD():IsVisible() then return end
     local st = holy[GetPtrHash(p)]
     if not st or (st.n or 0) < 1 then return end
     local first, second = st.src[1] or "HolyMantle", st.n > 1 and (st.src[2] or "HolyMantle") or nil
-    if first == "HolyMantle" and not second then return end
     if not holy_spr then
       holy_spr = Sprite()
       holy_spr:Load("gfx/ui/rp_holy_shields.anm2", true)
     end
     local t = p:GetPlayerType()
-    local cap = (t == 14 or t == 33) and 5 or math.max(p:GetHeartLimit() // 2, 12) - 1
+    -- the slot cap of 1.7.9b's own icon (RenderHearts 0x3a3a28): 5 for The Forgotten / The Soul (16 / 17)
+    local cap = (t == 16 or t == 17) and 5 or math.max(p:GetHeartLimit() // 2, 12) - 1
     local slots = (p:GetEffectiveMaxHearts() + 1) // 2 + (p:GetSoulHearts() + 1) // 2 + p:GetBrokenHearts()
     local idx = math.min(slots, cap)
     local P = REPPLUS_HOLY_POS
@@ -963,7 +1225,8 @@
     end
   end)
   -- horse I'm Drowsy (41) / I'm Excited!!! (42), REP+ UsePill 0x7c72e9 / 0x7c7334: the horse pill also sets
-  -- Level state flag 24 / 25 (new in REP+, Game+0x215f0 on Switch, cleared with the floor), and every room
+  -- Level state flag 24 / 25 (new in REP+, Game+0x215f0 on Switch; Level::Init 0x3e0858 clears only bits 0-23,
+  -- so mod.pill_floor / pill_frame remember whose floor the flags belong to), and every room
   -- of the floor starts like after the pill (REP+ 0x7f7a99..0x7f7c1c): Drowsy, broken-watch state 1 and the
   -- room's slowdown (Switch Room+0x78f0, set by UsePill 0x2e1548) at 0x7fffffff; Excited, state 2 and for each
   -- main player the Excited timer (Player+0x1d60) = (Random(2) + 2) * 900 on its pill RNG 42 and null effect 28.
@@ -972,11 +1235,13 @@
     if state ~= "ready" or not color or color & 0x800 == 0 then return end
     local g = C.gameptr()
     if g then poke(g, LEVEL_FLAGS, "i32", (peek(g, LEVEL_FLAGS, "i32") or 0) | 0x1000000) end
+    mod.pill_floor, mod.pill_frame = Game():GetLevel():GetDungeonPlacementSeed(), Game():GetFrameCount()
   end, 41)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_PILL, -10000, function(_, eff, _, _, color)
     if state ~= "ready" or not color or color & 0x800 == 0 then return end
     local g = C.gameptr()
     if g then poke(g, LEVEL_FLAGS, "i32", (peek(g, LEVEL_FLAGS, "i32") or 0) | 0x2000000) end
+    mod.pill_floor, mod.pill_frame = Game():GetLevel():GetDungeonPlacementSeed(), Game():GetFrameCount()
   end, 42)
   -- Hagalaz (rune 32), REP+ 0x5b28e3 (called from UseCard 0x7b4389 after the rocks are broken): every enemy of the
   -- first list is killed (ROCK_CRUMBLE), every enemy of the second loses its armour (Morph to the pair, subtype 0, no
@@ -1003,6 +1268,8 @@
           sfx:Play(SoundEffect.SOUND_ROCK_CRUMBLE, 1, 2, false, 1)
         elseif HAGA_MORPH[t] and HAGA_MORPH[t][v] then
           local to = HAGA_MORPH[t][v]
+          -- 1.9.7.20 Morph 0x6c86e8: a Host closed at that moment keeps no FLAG_NO_TARGET without its skull
+          if t == 27 then e:ClearEntityFlags(EntityFlag.FLAG_NO_TARGET) end
           e:ToNPC():Morph(to[1], to[2], 0, -1)
           sfx:Play(SoundEffect.SOUND_DEATH_BURST_SMALL, 1, 2, false, 1)
           for _ = 1, rng:RandomInt(6) + 6 do
@@ -1109,6 +1376,11 @@
     local g = C.gameptr()
     local f = g and peek(g, LEVEL_FLAGS, "i32") or 0
     if f & 0x3000000 == 0 then return end
+    if mod.pill_floor ~= Game():GetLevel():GetDungeonPlacementSeed()  -- another floor or run
+        or Game():GetFrameCount() < (mod.pill_frame or 0) then  -- the same seed again, or time went back before the pill
+      poke(g, LEVEL_FLAGS, "i32", f & ~0x3000000)
+      return
+    end
     local room = Game():GetRoom()
     if f & 0x1000000 ~= 0 then
       room:SetBrokenWatchState(1)
@@ -1306,8 +1578,8 @@
   -- Boss Rush wave counter (REP+ 10, HUD render 0x9a46bf..0x9a48a8): in the Boss Rush room (type 17) while its
   -- ambush runs, gfx/ui/ui_bosshealthbar_rush.png (64x32) at ((W - 64) / 2, 20 - 24 * (1 - HUD offset)) and
   -- "wave/waves" right-aligned at +53, +7. Ambush = Game+0x26faa8 on Switch (Room::Update 0x46e664; PC
-  -- Game+0x265b0): +0x38 running, +0x3c current wave, +0x30 waves. REP+ moves it 20 lower for two HUD states
-  -- (PC Game+0x2619c, +0x26630) not found on Switch; not done.
+  -- Game+0x265b0): +0x38 running, +0x3c current wave, +0x30 waves. REP+ moves it 20 lower while the big map is
+  -- on the screen (Minimap+0x2d0 > 0, .22 0x9c343e; Switch Minimap = Game+0x24ee70, +0x36c) and 20 on a victory lap (0x9c348f).
   local AMBUSH = 0x26faa8
   local rush_spr, rush_font
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_RENDER, 10000, function()
@@ -1326,6 +1598,8 @@
     end
     local x = (Isaac.GetScreenWidth() - 64) * 0.5
     local y = 20 - 24 * (1 - (Options.HUDOffset or 1))
+    if (peek(g, 0x24ee70 + 0x36c, "f32") or 0) > 0 then y = y + 20 end
+    if Game():GetVictoryLap() > 0 then y = y + 20 end
     rush_spr:Render(Vector(x, y), Vector.Zero, Vector.Zero)
     local txt = wave .. "/" .. waves
     rush_font:DrawString(txt, x + 53 - rush_font:GetStringWidth(txt), y + 7, KColor(1, 1, 1, 1), 0, false)
@@ -1724,12 +1998,136 @@
     tear:AddTearFlags(TearFlags.TEAR_PIERCING)
     if tear.Variant == 0 then tear:ChangeVariant(11) elseif tear.Variant == 1 then tear:ChangeVariant(12) end
   end)
+  -- Notes of REP+ 1.9.7.22 (J527) that need no native hook, or go together with one (repplus_hooks.inc).
+  do
+  -- Scissors: every head shoots. 1.7.9b's head (familiar 78) only moves the player's shots to itself (TearsOffset), so
+  -- with more than one of them only the last one shoots; REP+ gives each its own weapon. Here each tear that leaves a
+  -- head is fired once more from each of the player's other heads. Lasers, bombs and knives stay with one head.
+  local head_copy = false
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_FIRE_TEAR, 10000, function(_, t)
+    if state ~= "ready" or head_copy then return end
+    local p = t.SpawnerEntity and t.SpawnerEntity:ToPlayer()
+    if not p then return end
+    local heads, near, dist = {}, nil, 60
+    for _, e in ipairs(Isaac.FindByType(3, 78, -1, false, false)) do
+      local f = e:ToFamiliar()
+      if f and f.Player and GetPtrHash(f.Player) == GetPtrHash(p) then
+        heads[#heads + 1] = f
+        local d = f.Position:Distance(t.Position)
+        if d < dist then near, dist = f, d end
+      end
+    end
+    if #heads < 2 or not near then return end
+    head_copy = true
+    local ok, err = pcall(function()
+      for _, h in ipairs(heads) do
+        if GetPtrHash(h) ~= GetPtrHash(near) then
+          local pos = t.Position + h.Position - near.Position
+          p:FireTear(pos, t.Velocity, true, false, false, p, 1).Position = pos
+        end
+      end
+    end)
+    head_copy = false
+    if not ok then C.log("isaac-repplus: Scissors: " .. tostring(err)) end
+  end)
+
+  -- Tech X + Multidimensional Baby, REP+ Entity_Laser::Update 0x99afec: a flying ring (subtype 2) of a player or a
+  -- familiar whose line touches the baby (familiar 101) gets 1.333 of its speed and a copy; the two go 20 to the
+  -- sides of the path. Both change colour every frame (0x99b27a), light and dark in 16 frames.
+  local doubled = {}
+  local function ring_colour(l)
+    local n = l.FrameCount % 16
+    local w = (n >= 8 and 16 - n or n) / 8
+    local c = Color(1, 1, 1, 1, 0.4 * w - 0.2, 0.4 * w - 0.2, 0.4 * w - 0.2)
+    c:SetColorize(1 + 2 * w, 1 + 2 * w, 1 + 2 * w, 1)
+    l:SetColor(c, 2, 255, false, true)
+  end
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_LASER_UPDATE, 10000, function(_, l)
+    if state ~= "ready" or l.SubType ~= 2 or (l.SpawnerType ~= 1 and l.SpawnerType ~= 3) then return end
+    local key = GetPtrHash(l)
+    if doubled[key] == l.InitSeed then ring_colour(l) return end
+    local hit
+    for _, b in ipairs(Isaac.FindByType(3, 101, -1, false, false)) do
+      if math.abs(b.Position:Distance(l.Position) - l.Radius) < b.Size then hit = true break end
+    end
+    if not hit then return end
+    local src = l.SpawnerEntity
+    local f = src and src:ToFamiliar()
+    local p = src and src:ToPlayer() or f and f.Player
+    if not p then return end
+    doubled[key] = l.InitSeed
+    l.Velocity = l.Velocity * 1.333
+    local side = l.Velocity:Rotated(90)
+    side = side:Length() > 0.01 and side:Resized(20) or Vector(0, 0)
+    local c = p:FireTechXLaser(l.Position + side, l.Velocity, l.Radius, src, 1)
+    l.Position = l.Position - side
+    if not c then return end
+    doubled[GetPtrHash(c)] = c.InitSeed
+    c.Velocity, c.CollisionDamage, c.TearFlags = l.Velocity, l.CollisionDamage, l.TearFlags
+    c.SpriteScale, c.Timeout, c.Color = l.SpriteScale, l.Timeout, l.Color
+    c.DepthOffset, c.PositionOffset = l.DepthOffset, l.PositionOffset
+    ring_colour(l)
+    ring_colour(c)
+  end)
+
+  -- The Mother's Shadow sequence (curse mist): Strawman's Keeper and Found Soul stay (native hooks), but take no part.
+  -- REP+ 0x50ef20: such a player is not drawn, not hit, not a target and can't be controlled.
+  local hidden = {}
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PLAYER_UPDATE, 10000, function(_, p)
+    if state ~= "ready" then return end
+    local key, parent = GetPtrHash(p), p.Parent
+    if parent and p:HasCurseMistEffect() and
+       (p:GetEffects():HasCollectibleEffect(667) or (p.Variant == 1 and p.BabySkin == 59)) then
+      if not hidden[key] then hidden[key] = {p.EntityCollisionClass, p.GridCollisionClass} end
+      p.Visible, p.ControlsEnabled = false, false
+      p.EntityCollisionClass, p.GridCollisionClass = 0, 0
+      p:AddEntityFlags(EntityFlag.FLAG_NO_TARGET)
+      p.Position, p.Velocity = parent.Position, Vector(0, 0)
+    elseif hidden[key] then
+      p.Visible, p.ControlsEnabled = true, true
+      p.EntityCollisionClass, p.GridCollisionClass = hidden[key][1], hidden[key][2]
+      p:ClearEntityFlags(EntityFlag.FLAG_NO_TARGET)
+      hidden[key] = nil
+    end
+  end)
+
+  -- Blank Card + ? Card with Schoolbag: Blank Card is used up, the other held item takes its slot and was then discharged in
+  -- its place. REP+ 1.9.7.22 (0x5c3030) keeps that item's charge.
+  local kept = {}  -- GetPtrHash(player) -> {item, charge, battery charge} of the second slot
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_USE_ITEM, 10000, function(_, _, _, p, _, slot)
+    if state ~= "ready" or slot ~= 0 or p:GetCard(0) ~= Card.CARD_QUESTIONMARK then return end
+    local item = p:GetActiveItem(1)
+    if item > 0 then kept[GetPtrHash(p)] = {item, p:GetActiveCharge(1), p:GetBatteryCharge(1)} end
+  end, CollectibleType.COLLECTIBLE_BLANK_CARD)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PEFFECT_UPDATE, 10000, function(_, p)
+    local k = kept[GetPtrHash(p)]
+    if not k then return end
+    kept[GetPtrHash(p)] = nil
+    if p:GetActiveItem(0) == k[1] and p:GetActiveCharge(0) < k[2] then p:SetActiveCharge(k[2] + k[3], 0) end
+  end)
+
+  -- Black Market entered by a teleport (The Forgotten with Birthright): the native hook makes the door, here it gets its
+  -- target, the crawl space (REP+ 0x74b766), or the first room when the floor has no way back from it.
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function()
+    doubled = {}
+    if state ~= "ready" then return end
+    local room, level = Game():GetRoom(), Game():GetLevel()
+    if room:GetType() ~= RoomType.ROOM_BLACK_MARKET then return end
+    local to = level.DungeonReturnRoomIndex >= 0 and -4 or level:GetStartingRoomIndex()
+    for slot = 0, 7 do
+      local d = room:GetDoor(slot)
+      if d and d.TargetRoomIndex ~= -4 then d.TargetRoomIndex = to end
+    end
+  end)
+  end
   -- Karma (trinket 85), REP+ Entity_Slot player collision 0x662a70 (variant switch 0x663d18): with Karma, after
   -- paying, 1 in 3 (slot RNG Next % 3 == 0) then a roll f in [0,1), m = trinket multiplier:
   --   Beggar (4): f < 0.4 m coins back, < 0.8 heal 2*m (one red heart), < 0.95 DonateLuck(m)   (0x662c0a)
   --   Shop Restock Machine (10): f < 0.15 DonateLuck(m)                                        (0x662c9c)
-  --   Blood Donation (2), Devil Beggar (5), Hell Game (15), Confessional (17), paid with damage:
+  --   Blood Donation (2), Confessional (17), paid with damage:
   --     f < 0.4 a Beggar 6.4 near the slot, < 0.8 heal 2*m, < 0.95 DonateLuck(m)              (0x662de9)
+  --   (REP+ 1.9.7.16 rolled this for every slot that hurts, Devil Beggar 5 and Hell Game 15 too; 1.9.7.20
+  --   0x669735 only for variants 2 and 17)
   local karma_pay = {}
   local function karma_roll(p, slot, kind)
     if not p:HasTrinket(85) then return end
@@ -1754,7 +2152,7 @@
   end)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_ENTITY_TAKE_DMG, -10000, function(_, e, _, _, src)
     local s = src and src.Entity
-    if state == "ready" and e.Type == 1 and s and s.Type == 6 and (s.Variant == 2 or s.Variant == 5 or s.Variant == 15 or s.Variant == 17) then
+    if state == "ready" and e.Type == 1 and s and s.Type == 6 and (s.Variant == 2 or s.Variant == 17) then
       local p = e:ToPlayer()
       if p and p:HasTrinket(85) then karma_pay[#karma_pay + 1] = {p = p, slot = s, kind = "blood"} end
     end
@@ -1782,7 +2180,8 @@
     local v = col.Variant
     if v ~= 2 and v ~= 5 and v ~= 15 and v ~= 17 then return end
     local f = mars_safe[GetPtrHash(e)]
-    if f and Game():GetFrameCount() - f < 15 then return false end
+    local now = Game():GetFrameCount()
+    if f and now >= f and now - f < 15 then return false end  -- (now < f: from an earlier run)
   end, EntityType.ENTITY_PLAYER)
   local function mars_blast(p)
     mars_safe[GetPtrHash(p)] = Game():GetFrameCount()
@@ -1836,7 +2235,8 @@
     slot_frame = Game():GetFrameCount()
   end, 177)
   local function slot_prize(_, e)
-    if slot_frame and Game():GetFrameCount() - slot_frame <= 8 then  -- HW: the prize spawns 6 frames after the use
+    local now = Game():GetFrameCount()
+    if slot_frame and now >= slot_frame and now - slot_frame <= 8 then  -- HW: the prize spawns 6 frames after the use
       slot_frame = nil
       slot_snd("Portable Slot Prize")
     end
@@ -1892,6 +2292,22 @@
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_ITEM, 10000, function()
     if state == "ready" then rp_snd("Esau Jr") end
   end, 703)
+  -- Esau Jr (703) moves the story items from the leaving character's item history to the other one with a plain erase, so the
+  -- inventory slots of a Tainted Isaac (indexes into that history) no longer fit and he could carry more than 8 items. REP+
+  -- 1.9.7.20 (0x7b5b84, note of 1.9.7.19) rebuilds the slots of the character that comes in; History = Player+0x24d0
+  do
+    local rebuild, swapped = C.sym("_ZN15IsaacRepentance7History16RebuildInventoryEv"), false
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_ITEM, 10000, function() swapped = true end, 703)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, function()
+      if not swapped then return end
+      swapped = false
+      if state ~= "ready" or not rebuild then return end
+      for i = 0, Game():GetNumPlayers() - 1 do
+        local p = Isaac.GetPlayer(i)
+        if p and p:GetPlayerType() == PlayerType.PLAYER_ISAAC_B then C.call(rebuild, "vp", C.offset(C.ptr(p), 0x24d0)) end
+      end
+    end)
+  end
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_ITEM, 10000, function()
     if state == "ready" then rp_snd("Book of Shadows Sigil") end
   end, 58)
@@ -1945,6 +2361,26 @@
     if n and infamy_seen and n > infamy_seen then rp_snd("Infamy Deflect") end
     infamy_seen = n
   end)
+  -- The shrinking of an enemy ends soon: it flashes white for its last 59 frames (NPC+0x2a4), REP+ 0x6c8484..0x6c8591:
+  -- colour offset 60/255 mixed with none by clamp(sin(room frame * 0.3) + 0.5, 0, 1).
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_NPC_UPDATE, 10000, function(_, npc)
+    if state ~= "ready" or not npc:HasEntityFlags(EntityFlag.FLAG_SHRINK) then return end
+    local left = peek(C.ptr(npc), 0x2a4, "i32") or 0
+    if left < 1 or left > 59 then return end
+    local k = 1 - math.max(0, math.min(1, math.sin(Game():GetRoom():GetFrameCount() * 0.3) + 0.5))
+    if k > 0 then npc:SetColor(Color(1, 1, 1, 1, k * 60 / 255, k * 60 / 255, k * 60 / 255), 2, 0, false, false) end
+  end)
+  -- Shrunken enemies leave no creep in REP+: 211 (0x50bb2e), Brains 32 / 279 / 301 (0x5132a4, 301 leaves green creep, 23), Bone
+  -- Knight 283 (0x515153) and 861 on death (0x4df13f). The game sets the spawner before MC_POST_EFFECT_INIT.
+  do
+  local no_creep = {[32] = true, [211] = true, [279] = true, [283] = true, [301] = true, [861] = true}
+  local function shrunk_creep(_, e)
+    local s = state == "ready" and e.SpawnerEntity
+    if s and no_creep[s.Type] and s:HasEntityFlags(EntityFlag.FLAG_SHRINK) then e:Remove() end
+  end
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_INIT, -10000, shrunk_creep, 22)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_INIT, -10000, shrunk_creep, 23)
+  end
   -- Thrown poop (Mom's Bracelet and other lifts), REP+ 0x7d296d: throwing an entity of type 245 plays
   -- SOUND_POOP_THROW (865). The throw sets FLAG_THROWN (checked on the console: HELD until the throw, then THROWN).
   local poop_thrown = {}
@@ -1970,6 +2406,7 @@
       if st == 2 then rp_snd("Suplex Grab") elseif st == 3 then rp_snd("Suplex Jump") end
     end
     suplex_st[h] = st
+    if pl:GetSprite():IsEventTriggered("Poof") then rp_snd("REP+ Suplex Land") end  -- 0x7dd386
   end)
   -- Ocular Rift (606): a tear that rolls the rift flag (REP+ 0x7c218f) plays SOUND_OCCULAR_RIFT_SHOOT (1087), and
   -- each rift it opens (effect 1000.180, REP+ 0x649af4 / 0x64a4d3 / 0x677995 / 0x96cd7e / 0x96f2f2)
@@ -1977,8 +2414,17 @@
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_FIRE_TEAR, 10000, function(_, t)
     if state == "ready" and t:HasTearFlags(TearFlags.TEAR_RIFT) then rp_snd("Ocular Rift Shoot") end
   end)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_INIT, 10000, function()
-    if state == "ready" then rp_snd("Ocular Rift Portal") end
+  -- REP+ 1.9.7.20 fixed the portal sound repeating with Aquarius (its creep opens rifts all the time): here a rift
+  -- from a creep (spawner is an effect) is silent, and the sound plays at most once per 15 frames.
+  local rift_snd_frame = -100
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_INIT, 10000, function(_, e)
+    if state ~= "ready" then return end
+    local sp = e.SpawnerEntity
+    if sp and sp.Type == 1000 then return end
+    local fr = Game():GetFrameCount()
+    if fr >= rift_snd_frame and fr - rift_snd_frame < 15 then return end  -- (a new run starts the count again)
+    rift_snd_frame = fr
+    rp_snd("Ocular Rift Portal")
   end, 180)
   -- Butter! (trinket 122), Entity_Player::DropTrinket REP+ 0x771e85..0x771f04: dropping it plays SOUND_BUTTER_DROP
   -- (901). The dropped trinket is spawned with the player as spawner (checked on the console).
@@ -2070,7 +2516,8 @@
   -- {variant or nil, "a" = animation started / "e" = event, name, sound}; found from the REP+ exe by the string
   -- pushed before each new sound (site list: isaac-repplus/REPPLUS_SOUNDS.md).
   local BOSS_SND = {
-    [411] = {{nil, "e", "Hide", "REP+ Bighorn Close Big"}, {nil, "e", "Crack", "REP+ Bighorn Crack Big"}, {nil, "e", "Open", "REP+ Bighorn Open Big"}, {nil, "a", "HandSlap", "REP+ Bighorn Hand Appear"}, {nil, "e", "Hide", "REP+ Bighorn Hide"}, {nil, "a", "Charge", "REP+ Bighorn Pre Spit"}, {nil, "a", "SmallHoleClose", "REP+ Bighorn Close Small"}, {nil, "a", "DizzyEnd", "REP+ Bighorn Dizzy Shake"}},
+    [411] = {{-1, "e", "Hide", "REP+ Bighorn Close Big"}, {0, "e", "BombExplode", "REP+ Bighorn Hurt"}, {-1, "e", "Crack", "REP+ Bighorn Crack Big"}, {-1, "e", "Open", "REP+ Bighorn Open Big"},
+      {0, "a", "PopUp", "REP+ Bighorn Appear"}, {0, "e", "Shoot", "REP+ Bighorn Spit"}, {-1, "e", "Shake", "REP+ Bighorn Bighole Shake"}, {1, "e", "Hide", "REP+ Bighorn Hand Hide"}, {1, "e", "Crack", "REP+ Bighorn Smallhole Crack"}, {1, "e", "Open", "REP+ Bighorn Smallhole Open"}, {1, "e", "Shake", "REP+ Bighorn Smallhole Shake"}, {nil, "a", "HandSlap", "REP+ Bighorn Hand Appear"}, {-1, "e", "Hide", "REP+ Bighorn Hide"}, {nil, "a", "Charge", "REP+ Bighorn Pre Spit"}, {nil, "a", "SmallHoleClose", "REP+ Bighorn Close Small"}, {nil, "a", "DizzyEnd", "REP+ Bighorn Dizzy Shake"}},
     [265] = {{nil, "a", "Jumping", "REP+ Cage Jump"}, {nil, "a", "Attack1", "REP+ Cage Ribs"}, {nil, "a", "RollStart", "REP+ Cage Roll Start"}, {nil, "a", "Puking", "REP+ Cage Prep Shoot"}, {nil, "a", "Taunt", "REP+ Cage Roll Stop"}, {nil, "a", "RollLoop", "REP+ Cage Roll Bounce"}},
     [66] = {{nil, "a", "Attack02", "REP+ Death Lean"}, {nil, "e", "Vox", "REP+ Death Vox"}, {nil, "a", "Attack01", "REP+ Death Spawn Prep"}, {nil, "a", "Attack04", "REP+ Death Spawn Prep"}, {nil, "a", "Attack", "REP+ Death Spawn Prep"}, {nil, "a", "Throw", "REP+ Death Sickle"}},  -- Throw: the scythes (66.10) SetAnimation 0x45b00e, sound 0x45b039
     [62] = {{nil, "e", "Dive", "REP+ Pin Dive"}, {nil, "e", "Popup", "REP+ Pin Popup"}},
@@ -2078,13 +2525,20 @@
     [36] = {{nil, "e", "FaceAttackAppear", "REP+ Gurdy Face Attack Appear"}, {nil, "e", "FaceAttackHide", "REP+ Gurdy Face Attack Hide"}, {nil, "e", "SmileAppear", "REP+ Gurdy Face Smile Appear"}, {nil, "e", "SmileHide", "REP+ Gurdy Face Smile Hide"}},
     [404] = {{nil, "e", "BombDrop", "REP+ Little Horn Bomb Drop"}, {nil, "e", "Dive", "REP+ Little Horn Dive"}, {nil, "e", "HoleOpen", "REP+ Little Horn Hole Open"}, {nil, "e", "HoleExit", "REP+ Little Horn Hole Exit"}},
     [69] = {{nil, "e", "Giggle", "REP+ Loki Giggle"}, {nil, "e", "Jump", "REP+ Loki Jump Out"}, {nil, "e", "JumpIn", "REP+ Loki Jump In"}},
-    [264] = {{nil, "e", "EndSucking", "REP+ Megafatty Gulp"}, {nil, "e", "StartSucking", "REP+ Megafatty Suckin"}, {nil, "e", "Shoot", "REP+ Megafatty Vomit"}},
+    [264] = {{nil, "e", "EndSucking", "REP+ Megafatty Gulp"}, {nil, "e", "StartSucking", "REP+ Megafatty Suckin"}, {nil, "e", "Shoot", "REP+ Megafatty Vomit"}, {nil, "e", "Fart", "REP+ Megafatty Megafart"}},
     [401] = {{nil, "a", "Attack2Shooting", "REP+ Stain Attack Vox", true}},  -- once per attack (HW: 90 a minute on loop restarts)
     [410] = {{nil, "e", "ScareSFX", "REP+ Sisters Vis Scare"}},
     [81] = {{nil, "e", "FlapChase", "REP+ Fallen Flap Chase"}, {nil, "e", "Flap", "REP+ Fallen Flap"}, {nil, "e", "OpenWings", "REP+ Fallen Open Wings"}},
-    [403] = {{nil, "e", "ArmsUp", "REP+ Forsaken Arms Up"}},
+    [403] = {{nil, "e", "ArmsUp", "REP+ Forsaken Arms Up"}, {nil, "a", "FadeOut", "REP+ Forsaken Ghost Fade"}},
     [914] = {{nil, "e", "Shoot", "REP+ Clog Poopsmoke"}},
     [259] = {{nil, "a", "Vanish", "REP+ Imp Warp Out"}},
+    [409] = {{0, "a", "Attack01", "REP+ Ragmega Inhale", true}, {0, "a", "Cover", "REP+ Ragmega Invincible On"}, {0, "a", "Uncover", "REP+ Ragmega Invincible Off"}},
+    [79] = {{11, "a", "Rage", "REP+ Steven Small Growl", true}},
+    [74] = {{nil, "a", "JumpUp", "REP+ Blastocyst Bigjump"}, {nil, "a", "Attack", "REP+ Blastocyst Jump"}, {nil, "a", "Walk", "REP+ Blastocyst Jump"}},
+    [75] = {{nil, "a", "Attack", "REP+ Blastocyst Littlejump"}, {nil, "a", "Walk", "REP+ Blastocyst Littlejump"}},
+    [76] = {{nil, "a", "Attack", "REP+ Blastocyst Littlejump"}, {nil, "a", "Walk", "REP+ Blastocyst Littlejump"}},
+    [260] = {{0, "a", "AngryNoSkin", "REP+ Haunt Charge", true}, {10, "a", "FloatChase", "REP+ Haunt Release Lilhaunts", true}},
+    [65] = {{nil, "a", "Cry", "REP+ War Knockdown", true}, {0, "a", "DashStart", "REP+ War Triplecharge", true}},
   }
   local boss_anim = {}
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_NPC_UPDATE, 10000, function(_, npc)
@@ -2098,7 +2552,7 @@
     local started = prev and (prev[1] ~= an or fr < prev[2])
     boss_anim[h] = {an, fr}
     for _, r in ipairs(rules) do
-      if r[1] == nil or r[1] == npc.Variant then
+      if r[1] == nil or r[1] == npc.Variant or (r[1] == -1 and npc.Variant ~= 1) then  -- -1: all but variant 1
         if r[2] == "e" then
           if sp:IsEventTriggered(r[3]) then rp_snd(r[4]) end
         elseif started and an == r[3] and not (r[5] and prev[1] == an) then rp_snd(r[4]) end
@@ -2106,6 +2560,715 @@
     end
   end)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, 10000, function() boss_anim = {} end)
+  -- Boss sounds with a condition of their own (1.9.7.20 Entity_NPC::play_sound 0x6de590: id, volume, frame delay, loop, pitch).
+  -- The delay is the time until the same sound may play again, so a random one spreads the growls out.
+  do
+    local function say(npc, name, delay)
+      local id = Isaac.GetSoundIdByName(name)
+      if id and id > 0 then npc:PlaySound(id, 1, delay or 2, false, 1) end
+    end
+    local was = {}   -- per NPC: State, StateFrame and grid index of the last update
+    local BOUNCE = {[71] = "Large", [72] = "Medium", [73] = "Small"}
+    local function grid_type(idx)
+      local g = Game():GetRoom():GetGridEntity(idx)
+      return g and g:GetType() or 0
+    end
+    local function low_hp(npc) return npc.HitPoints < npc.MaxHitPoints * 0.3 end
+    -- 0x46fdb1 (Larry Jr. family) and 0x47f71f (Carrion Queen): a poop left on the way
+    local function poop_left(npc, w)
+      local idx = Game():GetRoom():GetGridIndex(npc.Position)
+      local t = grid_type(idx)
+      if t == GridEntityType.GRID_POOP and w.idx == idx and w.gt ~= t then say(npc, "REP+ Drop Poop") end
+      w.idx, w.gt = idx, t
+    end
+    local rules = {}
+    rules[19] = function(npc, w)  -- 0x46ebe4: the head of a chain growls (19.0 Larry Jr., 19.1 The Hollow)
+      poop_left(npc, w)
+      if npc.Parent or not npc.Child then return end
+      local d = Random() % 120
+      if d == 0 then return end
+      if npc.Variant == 0 then say(npc, "REP+ Larryjr Vocal", d) elseif npc.Variant == 1 then say(npc, "REP+ Hollow Vocal", d) end
+    end
+    rules[89] = function(npc)  -- 0x46ec73, 0x553ccc: Buttlicker's head
+      local d = Random() % 120
+      if not npc.Parent and d ~= 0 then say(npc, "REP+ Buttlicker Growl", d) end
+    end
+    rules[28] = function(npc, w)
+      if npc.Variant ~= 2 then return end
+      poop_left(npc, w)
+      if npc.State == 4 then
+        if low_hp(npc) then  -- 0x47fe16: the diagonal charge below 30% health
+          if npc:CollidesWithGrid() then say(npc, "REP+ Carrionqueen Bounce") end
+          local d = Random() % 100
+          if d ~= 0 then say(npc, "REP+ Carrionqueen Diagvox", d) end
+        elseif w.st and w.st ~= 4 then say(npc, "REP+ Carrionqueen Diagstart", 30) end  -- 0x48031f, 0x480632
+      elseif npc.State == 13 and w.sf == 0 and npc.StateFrame == 1 then  -- 0x47f39c: 994 instead of 116
+        SFXManager():Stop(116)
+        say(npc, "REP+ Carrionqueen Roar")
+      end
+    end
+    rules[69] = function(npc)  -- 0x46be58: the eight-way attack; 0x46bf15, 0x46bfae, 0x46c048: the others
+      local sp = npc:GetSprite()
+      if not sp:IsEventTriggered("Shoot") then return end
+      local an = sp:GetAnimation()  -- Attack03 = state 9, Attack01 = state 10; Attack02 (state 8) has no new sound
+      if an == "Attack03" then say(npc, "REP+ Loki Shoot 8Way") elseif an == "Attack01" then say(npc, "REP+ Loki Shoot") end
+    end
+    rules[81] = function(npc, w)  -- 0x45ffc6: in the chase (state 9) for 120 updates; 1.7.9b's StateFrame stops at 1 there
+      local chase = npc.State == 9 and npc:GetSprite():IsPlaying("Charge")
+      w.chase = chase and (w.chase or 0) + 1 or 0
+      if w.chase > 120 and Random() % 60 ~= 0 then say(npc, "REP+ Fallen Chase Growl", 120) end
+    end
+    local function bounce(npc)  -- 0x46a80d
+      if not npc:CollidesWithGrid() then return end
+      if npc.Variant == 0 then say(npc, "REP+ Fistula Bounce Large", 20)
+      elseif npc.Variant == 1 then say(npc, "REP+ Teratoma Bounce " .. BOUNCE[npc.Type], 20) end
+    end
+    rules[71], rules[72], rules[73] = bounce, bounce, bounce
+    rules[260] = function(npc)  -- 0x485aa2
+      if npc.Variant == 0 and npc:GetSprite():IsPlaying("IdleSkin") and Random() % 100 == 0
+        and not SFXManager():IsPlaying(Isaac.GetSoundIdByName("REP+ Haunt Release Lilhaunts")) then say(npc, "REP+ Haunt Random", 100) end
+    end
+    local function on_state(st, name, delay)  -- the state starts
+      return function(npc, w) if npc.State == st and w.st and w.st ~= st then say(npc, name, delay) end end
+    end
+    rules[237] = on_state(8, "REP+ Gurglings Attack", 20)  -- 0x535b7a: the dash
+    rules[301] = on_state(8, "REP+ Poisonmind Hurt")       -- 0x5190cf
+    rules[860] = on_state(6, "REP+ Unborn Warp")           -- 0x4e3640
+    rules[97] = function(npc, w)  -- 0x466e45: Mask of Infamy starts its dash (I1 0 -> 1)
+      if npc.I1 == 1 and w.i1 == 0 then say(npc, "REP+ Maskinfamy Dash") end
+      w.i1 = npc.I1
+    end
+    rules[409] = function(npc, w)
+      if npc.Variant == 2 then  -- 0x49a565: he sends out his three beams
+        if not w.st and npc.FrameCount <= 1 then say(npc, "REP+ Ragmega Beam") end
+      elseif npc.Variant == 0 then  -- 0x49a6b5
+        if npc.StateFrame == 20 and w.sf == 19 and npc:GetSprite():GetAnimation():sub(1, 8) == "Attack01" then say(npc, "REP+ Ragmega Exhale") end
+      elseif npc.State == 4 and w.st and w.st ~= 4 then say(npc, "REP+ Ragmega Ball Attack") end  -- 0x49acb7
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_NPC_UPDATE, 10000, function(_, npc)
+      local f = rules[npc.Type]
+      if not f or state ~= "ready" then return end
+      local h = GetPtrHash(npc)
+      local w = was[h]
+      if not w then w = {}; was[h] = w end
+      f(npc, w)
+      w.st, w.sf = npc.State, npc.StateFrame
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, 10000, function() was = {} end)
+    -- deaths: the last piece of a Larry Jr. / Hollow chain (two sounds in turn), a big Fistula bursting (0x46afd5)
+    local turn = false
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NPC_DEATH, 10000, function(_, npc)
+      if state ~= "ready" or npc.Parent or npc.Child or npc.Variant > 1 then return end
+      turn = not turn
+      say(npc, (npc.Variant == 0 and "REP+ Larryjr Death" or "REP+ Hollow Death") .. (turn and " 02" or ""))
+    end, 19)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NPC_DEATH, 10000, function(_, npc)
+      if state == "ready" and npc.Variant == 0 then say(npc, "REP+ Fistula Burst Large", 20) end
+    end, 71)
+  end
+  -- Active items: the sounds 1.9.7.20 plays in Entity_Player::UseActiveItem (0x5b9b40, its two jump tables), volume and pitch 1.
+  -- Rows: sound, and "anim" = only when the use shows the item (no USE_NOANIM), a number = the 1.7.9b sound it replaces.
+  do
+    local ACT = {
+      [33] = {"REP+ Thebible"}, [58] = {"REP+ Bookofshadows"}, [164] = {"REP+ Redcandle"}, [289] = {"REP+ Redcandle"}, [357] = {"REP+ Box Of Friends"}, [39] = {"REP+ Momsbra"}, [41] = {"REP+ Momsbra"}, [66] = {"REP+ Hourglass"}, [97] = {"REP+ Bookofsin"},
+      [102] = {"REP+ Moms Random Pill"}, [105] = {"REP+ The D6 Roll", "anim"}, [124] = {"REP+ Deadsceascrolls"}, [126] = {"REP+ Razorblade"},
+      [135] = {"REP+ Ivbag"}, [136] = {"REP+ Bestfriend"}, [158] = {"REP+ Crystalball"}, [192] = {"REP+ Telepathydummy"},
+      [282] = {"REP+ Howtojump"}, [283] = {"REP+ The D6 Roll", "anim"}, [288] = {"REP+ Boxofspiders"}, [292] = {"REP+ Satanicbible"},
+      [297] = {"REP+ Pandoras Box"}, [324] = {"REP+ Undefined Teleport"}, [347] = {"REP+ Diplopia"}, [348] = {"REP+ Moms Random Pill"},
+      [349] = {"REP+ Woodennickel"}, [386] = {"REP+ The D6 Roll", "anim"}, [396] = {"REP+ Ventriclerazor"}, [406] = {"REP+ The D6 Roll", "anim"},
+      [427] = {"REP+ Minecrafter"}, [437] = {"REP+ The D6 Roll", "anim"}, [439] = {"REP+ Moms Box", "anim"}, [475] = {"REP+ Plan C"},
+      [478] = {"REP+ Pause Freeze"}, [479] = {"REP+ Smelter Swallow", "anim"}, [481] = {"REP+ Dataminer"}, [485] = {"REP+ Crookedpenny"},
+      [486] = {"REP+ Dullrazor"}, [504] = {"REP+ Brown Nugget Spawn", "anim"}, [512] = {"REP+ Blackhole Raise"}, [522] = {"REP+ Telekenesis", "anim"},
+      [527] = {"REP+ Mr Me"}, [550] = {"REP+ Brokenshovel", "anim"}, [609] = {"REP+ The D6 Roll", "anim"}, [628] = {"Forget Me Now"},
+      [636] = {"REP+ Rkey"}, [642] = {"REP+ Magicskin", 316}, [705] = {"REP+ Darkarts Activate", 275}, [710] = {"REP+ Bagofcrafting"},
+      [723] = {"REP+ The D6 Roll", "anim"}, [728] = {"REP+ Gello"}, [729] = {"REP+ Decapattack"},
+    }
+    local before = {}  -- what the use depends on, taken before it
+    local function pedestals()
+      local n = 0
+      for _, e in ipairs(Isaac.FindByType(5, 100)) do
+        local k = e:ToPickup()
+        if e.SubType ~= 0 and not (k and k.Timeout > 0) then n = n + 1 end  -- a swallowed one stays 4 more updates (Timeout 4)
+      end
+      return n
+    end
+    local PRE = {
+      [147] = function(p) return p:GetEffects():HasCollectibleEffect(147) end,
+      [296] = function(p) return p:GetMaxHearts() + p:GetBoneHearts() end,
+      [383] = function() for _, t in ipairs(Isaac.FindByType(2)) do if t.SpawnerType == 1 then return true end end return false end,
+      [422] = function(p, slot) return slot >= 0 and slot <= 2 and slot_var(p, slot) >= 3 end,
+      [434] = function(p) return p:GetJarFlies() > 0 end,
+      [477] = pedestals, [706] = pedestals,
+      [523] = function(p) local a = C.ptr(p) return C.peek(a, 0x2438, "i64") == C.peek(a, 0x2440, "i64") end,  -- the box is empty
+    }
+    local POST = {
+      [147] = function(_, b) if not b then rp_snd("REP+ Notchedaxe") end end,
+      [296] = function(p, b) if p:GetMaxHearts() + p:GetBoneHearts() > b then rp_snd("REP+ Converter") end end,
+      [383] = function(_, b) if b then rp_snd("REP+ Teardetonator") end end,
+      [422] = function(_, b) rp_snd(b and "REP+ Glowinghourglass Fizzle" or "REP+ Glowinghourglass Activate") end,
+      [434] = function(_, b) if b then rp_snd("REP+ Jar Of Flies") end end,
+      [477] = function(_, b, used)  -- 0x5c508d: swallowed something, else did it hold an active item to use
+        if pedestals() < b then rp_snd("REP+ Void Consumed") rp_snd("REP+ Void Success")
+        else rp_snd(used and "REP+ Void Success" or "REP+ Void Fail") end
+      end,
+      [523] = function(_, b)
+        SFXManager():Stop(249)
+        rp_snd(b and "REP+ Movingbox Pack" or "REP+ Movingbox Unpack")
+      end,
+      [706] = function(_, b)
+        if pedestals() < b then rp_snd("REP+ Item Abyss") rp_snd("REP+ Abyss Success") else rp_snd("REP+ Void Fail") end
+      end,
+      [709] = function()  -- only when the leap started, which is where 1.7.9b plays 252
+        if SFXManager():IsPlaying(252) then SFXManager():Stop(252) rp_snd("REP+ Suplex Activate") end
+      end,
+      [711] = function()  -- 0x5ca872: one poof on each pedestal that turned
+        for _, e in ipairs(Isaac.FindByType(1000, 15)) do if e.FrameCount == 0 then rp_snd("REP+ Flip Poof") return end end
+      end,
+    }
+    local void_used
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_USE_ITEM, 10000, function(_, id, _, p, flags, slot)
+      if state ~= "ready" or not p then return end
+      if (flags or 0) & UseFlag.USE_VOID ~= 0 then void_used = Game():GetFrameCount() end
+      if id == 477 then void_used = nil end
+      if PRE[id] then before[id] = {PRE[id](p, slot or -1)} end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_ITEM, 10000, function(_, id, _, p, flags)
+      if state ~= "ready" or not p or p.Variant ~= 0 then return end
+      if (flags or 0) & UseFlag.USE_NOANIM == 0 then rp_snd("REP+ Item Raise") end  -- 0x5b9dcf: every use that shows the item
+      local row, f = ACT[id], POST[id]
+      if f then
+        local b = before[id]
+        before[id] = nil
+        if b or not PRE[id] then f(p, b and b[1], void_used == Game():GetFrameCount()) end
+      elseif row then
+        if row[2] == "anim" and (flags or 0) & UseFlag.USE_NOANIM ~= 0 then return end
+        if type(row[2]) == "number" then SFXManager():Stop(row[2]) end
+        rp_snd(row[1])
+        if id == 349 then  -- 0x5c21d0: and one more when a coin came out
+          for _, e in ipairs(Isaac.FindByType(5, 20)) do
+            if e.FrameCount == 0 and e.SpawnerType == 1 then rp_snd("REP+ Woodennickel Spawn") return end
+          end
+        end
+      end
+    end)
+  end
+  -- Sounds of tears, effects, familiars and passive items (1.9.7.20 addresses at each)
+  do
+    local function play(name, delay, loop)
+      local id = Isaac.GetSoundIdByName(name)
+      if id and id > 0 then SFXManager():Play(id, 1, delay or 2, loop or false, 1, 0) end
+    end
+    local function on(cb, f, arg)
+      Isaac.AddPriorityCallback(mod, cb, 10000, function(_, ...) if state == "ready" then return f(...) end end, arg)
+    end
+    -- a looped sound that lasts as long as `want`
+    local function loop(name, want)
+      local id = Isaac.GetSoundIdByName(name)
+      if not id or id <= 0 then return end
+      local sfx = SFXManager()
+      local playing = sfx:IsPlaying(id)
+      if want and not playing then sfx:Play(id, 1, 0, true, 1, 0) elseif playing and not want then sfx:Stop(id) end
+    end
+    local function near_player(pos, r)
+      for i = 0, Game():GetNumPlayers() - 1 do
+        if Isaac.GetPlayer(i).Position:Distance(pos) < r then return true end
+      end
+      return false
+    end
+    on(ModCallbacks.MC_POST_EFFECT_INIT, function() play("REP+ Boomerang Throw") end, 60)       -- 0x7872d6
+    on(ModCallbacks.MC_POST_EFFECT_INIT, function() play("REP+ Lingerbean Cloud") end, 105)     -- 0x7a6f74
+    on(ModCallbacks.MC_POST_EFFECT_INIT, function() play("REP+ Blackhole Throw") end, 107)      -- 0x787a2f
+    on(ModCallbacks.MC_POST_EFFECT_INIT, function() play("REP+ Friendlyball Throw") end, 81)    -- 0x78774e
+    on(ModCallbacks.MC_ENTITY_TAKE_DMG, function(e, _, _, src)                                  -- 0x5faf94: the boomerang hits
+      if src and src.Type == 1000 and src.Variant == 60 and e.Type ~= 1 then play("REP+ Boomerang Hit", 5) end
+    end)
+    -- the friendly ball: caught by the player's hand (sub type 3 = lying on the floor, 0x603df5), bouncing (0x603660)
+    local ball = {}
+    on(ModCallbacks.MC_POST_EFFECT_UPDATE, function(e)
+      local h = GetPtrHash(e)
+      local b = ball[h] or {}
+      local y = e.PositionOffset.Y
+      if b.y and b.y < y and y >= -1 and not b.down then play("REP+ Friendlyball Land"); b.down = true
+      elseif y < -4 then b.down = false end
+      b.y = y
+      if e.SubType == 3 then b.down3 = b.down3 or e.FrameCount end
+      ball[h] = b
+    end, 81)
+    on(ModCallbacks.MC_POST_ENTITY_REMOVE, function(e)
+      if Game():GetRoom():GetFrameCount() < 2 then return end  -- the room is being left
+      if e.Variant == 81 then
+        ball[GetPtrHash(e)] = nil
+        if e.SubType == 3 and near_player(e.Position, 45) then play("REP+ Friendlyball Pickup") end
+      elseif e.Variant == 60 and near_player(e.Position, 45) then play("REP+ Boomerang Catch") end  -- 0x5fb1d8
+    end, 1000)
+    -- blue spider (3.73) used up on an enemy (0x630592), frame delay 15
+    on(ModCallbacks.MC_POST_ENTITY_REMOVE, function(e)
+      if e.Variant == 73 and Game():GetRoom():GetFrameCount() > 2 then play("REP+ Bluespider Die", 15) end
+    end, 3)
+    on(ModCallbacks.MC_PRE_TEAR_COLLISION, function(t, e)  -- 0x67c664
+      if t.Variant == TearVariant.ERASER and e:IsVulnerableEnemy() then play("REP+ Eraser Hitenemy") end
+    end)
+    on(ModCallbacks.MC_PRE_FAMILIAR_COLLISION, function(_, e)  -- Slipped Rib 0x6311e3
+      if e.Type == 9 then play("REP+ Slipped Rib Deflect") end
+    end, 126)
+    on(ModCallbacks.MC_PRE_FAMILIAR_COLLISION, function(_, e)  -- Sissy Longlegs 0x62de18: the charm lasts 150 frames
+      if e:IsVulnerableEnemy() and not e:IsBoss() then play("REP+ Sissylonglegs Charm", 150) end
+    end, 66)
+    -- Rubber Cement (0x676fe3): a bouncing tear hits a wall or rock
+    on(ModCallbacks.MC_POST_TEAR_UPDATE, function(t)
+      if t:HasTearFlags(TearFlags.TEAR_BOUNCE) and t:CollidesWithGrid() then play("REP+ Rubber Cement") end
+    end)
+    on(ModCallbacks.MC_POST_BOMB_UPDATE, function(b)  -- 0x5dab6f
+      if b:HasTearFlags(TearFlags.TEAR_GLITTER_BOMB) and b:GetSprite():IsPlaying("Explode") and b:GetSprite():GetFrame() == 0 then
+        play("REP+ Glitterbomb Boom")
+      end
+    end)
+    on(ModCallbacks.MC_POST_ENTITY_KILL, function() play("REP+ Cage Death Start") end, 265)  -- 0x48e01a
+    -- Charged Baby (3.86): "Spawn" = a battery (0x624c6d), "Act" = the room stunned (0x624bba) or a charge given (0x624bf9)
+    local baby = {}
+    on(ModCallbacks.MC_FAMILIAR_UPDATE, function(f)
+      local h, an = GetPtrHash(f), f:GetSprite():GetAnimation()
+      local was = baby[h]
+      baby[h] = an
+      if not was or was == an then return end
+      if an == "Spawn" then play("REP+ Chargedbaby Battery")
+      elseif an == "Act" then
+        for _, e in ipairs(Isaac.GetRoomEntities()) do
+          if e:IsVulnerableEnemy() and e:HasEntityFlags(EntityFlag.FLAG_CONFUSION | EntityFlag.FLAG_FREEZE) then
+            return play("REP+ Chargedbaby Stun")
+          end
+        end
+        play("REP+ Chargedbaby Charge")
+      end
+    end, 86)
+    local spin = 0
+    on(ModCallbacks.MC_POST_UPDATE, function()
+      loop("REP+ Portal Entity Loop", #Isaac.FindByType(1000, 82, -1, false, false) > 0)  -- 0x6041af
+      -- Spin to Win (familiar 226, 0x629ac0): the loop fades in and out over 5 updates while its sprite plays "Spin"
+      local on_now = false
+      for _, f in ipairs(Isaac.FindByType(3, 226, -1, false, false)) do
+        on_now = on_now or f:GetSprite():IsPlaying("Spin")
+      end
+      spin = on_now and math.min(5, spin + 1) or math.max(0, spin - 1)
+      loop("REP+ Spin To Win", spin > 0)
+      if spin > 0 then
+        local id, sfx = Isaac.GetSoundIdByName("REP+ Spin To Win"), SFXManager()
+        sfx:AdjustVolume(id, spin * 0.2)
+        sfx:AdjustPitch(id, 0.7 + spin * 0.06)
+      end
+    end)
+    local pl = {}  -- per player: what the last update saw
+    local hurt = {}
+    on(ModCallbacks.MC_ENTITY_TAKE_DMG, function(e) hurt[GetPtrHash(e)] = Game():GetFrameCount() end, 1)
+    on(ModCallbacks.MC_POST_PLAYER_UPDATE, function(p)
+      local h = GetPtrHash(p)
+      local w = pl[h] or {}
+      pl[h] = w
+      local sp = p:GetSprite()
+      -- Sharp Plug (205, 0x79c0fc) charges the active item with health: the charge goes up in the update the player is hurt
+      if p:HasCollectible(205) then
+        local ch = p:GetActiveCharge(0)
+        if w.plug and ch > w.plug and Game():GetFrameCount() - (hurt[h] or -9) <= 1 then play("REP+ Sharp Plug", 5) end
+        w.plug = ch
+      else w.plug = nil end
+      -- Cambion Conception (412, 0x77e266): a new familiar bit (Switch Player+0x1dac, set in TakeDamage 0x2a6498)
+      if p:HasCollectible(412) then
+        local ep = C.ptr(p)
+        local b = ep and peek(ep, 0x1dac, "u32")
+        if w.camb and b and b & ~w.camb ~= 0 then play("REP+ Cambri Conception") end
+        w.camb = b
+      end
+      -- Gnawed Leaf (210, 0x78ea3f): turns to stone after 60 updates without moving or shooting
+      if p:HasCollectible(210) then
+        if p:GetMovementInput():Length() < 0.01 and p:GetShootingInput():Length() < 0.01 then
+          w.still = (w.still or 0) + 1
+          if w.still == 122 then play("REP+ Gnawedleaf Stone") end  -- this callback runs 60 times a second
+        else w.still = 0 end
+      end
+      if p:HasCollectible(725) then  -- IBS (0x784934; Switch charge Player+0x2844): full
+        local ep = C.ptr(p)
+        local ch = ep and peek(ep, 0x2844, "f32") or 0
+        if ch >= 1 and w.ibs and w.ibs < 1 then play("REP+ Ibs Gurgle") end
+        w.ibs = ch
+      end
+      -- standing in a portal (effect 82): the room change that follows sounds like it (0x6046a9). The portal is gone some
+      -- updates before the new room is there, so the time counts
+      for _, e in ipairs(Isaac.FindByType(1000, 82, -1, false, false)) do
+        if e.Position:Distance(p.Position) < 40 then w.hole = Game():GetFrameCount() end
+      end
+      local light = sp:IsPlaying("LightTravel")
+      if light and not w.light then play("REP+ Heavenslightdoor", 10) end  -- 0x5f8bfb
+      w.light = light
+      if p:HasCollectible(729) then  -- 0x7883c4: the head leaves the hand
+        local n = #Isaac.FindByType(3, 243, -1, false, false)
+        if w.head and n > w.head then play("REP+ Decapattack Throw") end
+        w.head = n
+      else w.head = nil end
+    end)
+    -- Doctor's Remote / Epic Fetus target (1000.30, 0x5f802f): the warning 12 updates before the first rocket
+    on(ModCallbacks.MC_POST_EFFECT_UPDATE, function(e)
+      if e.SubType ~= 10 and e.Timeout == 22 then play("REP+ Drsremote Warning") end
+    end, 30)
+    -- Safety Scissors (0x6ab05f): a troll bomb goes out instead of blowing up
+    on(ModCallbacks.MC_POST_ENTITY_REMOVE, function(e)
+      if (e.Variant == 3 or e.Variant == 4 or e.Variant == 18) and e.FrameCount < 5 and Game():GetRoom():GetFrameCount() > 1 then
+        for i = 0, Game():GetNumPlayers() - 1 do
+          if Isaac.GetPlayer(i):HasTrinket(63) then return play("REP+ Bomb Fuse Fizzle") end
+        end
+      end
+    end, 4)
+    -- the puddle a Pin shot (The Frail) leaves (0x65d3ef)
+    on(ModCallbacks.MC_POST_EFFECT_INIT, function(e)
+      local sp = e.SpawnerEntity
+      if sp and sp.Type == 9 and sp.SpawnerType == 62 then play("REP+ Frail Puddle") end
+    end, 25)
+    -- the friendly ball is raised (0x78753b): the use that lifts it, not the one that puts it back
+    on(ModCallbacks.MC_USE_ITEM, function(_, _, p)
+      if p and not p:GetSprite():GetAnimation():find("^Pickup") then play("REP+ Friendlyball Raise") end
+    end, 382)
+    -- the friendly ball catches an enemy (0x603cab: it vanishes with health left) and lets one out (0x603a44)
+    on(ModCallbacks.MC_POST_ENTITY_REMOVE, function(e)
+      if e.Type < 10 or e.Type >= 1000 or e.HitPoints <= 0 or Game():GetRoom():GetFrameCount() < 2 then return end
+      for _, b in ipairs(Isaac.FindByType(1000, 81, -1, false, false)) do
+        -- it has sub type 3 (to be picked up) from the catch on, the enemy goes an update later
+        local w = ball[GetPtrHash(b)]
+        if (b.SubType == 0 or b.SubType == 3 and (not w or not w.down3 or b.FrameCount - w.down3 < 3))
+          and b.Position:Distance(e.Position) < 60 + e.Size then return play("REP+ Friendlyball Capture") end
+      end
+    end)
+    on(ModCallbacks.MC_NPC_UPDATE, function(n)
+      if n.FrameCount > 1 or not n:HasEntityFlags(EntityFlag.FLAG_FRIENDLY) then return end
+      for _, b in ipairs(Isaac.FindByType(1000, 81, 1, false, false)) do
+        if b.Position:Distance(n.Position) < 60 then return play("REP+ Friendlyball Release", 10) end
+      end
+    end)
+    -- Mega Chest / big chest (5.340) opening (0x6ecb38)
+    -- not for the endings 3, 4, 5, 9 and 12 (Game::GetChestEnding, 0x6ecb06)
+    local chest, ending = {}, C.sym("_ZN15IsaacRepentance4Game14GetChestEndingEb")
+    on(ModCallbacks.MC_POST_PICKUP_UPDATE, function(e)
+      -- not by the frame: the touch comes after the update, so the first one seen may already be frame 1
+      local h, open = GetPtrHash(e), e:GetSprite():IsPlaying("Open")
+      if open and chest[h] == false then
+        local n = ending and C.call(ending, "ipi", C.gameptr(), 0) or 0
+        if not (n >= 3 and n <= 5 or n == 9 or n == 12) then play("REP+ Goldbosschest Open", 10) end
+      end
+      chest[h] = open
+    end, 340)
+    -- The Ladder (effect 1000.8) is laid down (0x7a8cf2): it shows up or moves to another tile
+    local ladder = {}
+    on(ModCallbacks.MC_POST_EFFECT_UPDATE, function(e)
+      local h, at = GetPtrHash(e), e.Visible and Game():GetRoom():GetGridIndex(e.Position) or -1
+      if ladder[h] and at ~= -1 and ladder[h] ~= at then play("REP+ Ladder") end
+      ladder[h] = at
+    end, 8)
+    on(ModCallbacks.MC_POST_NEW_ROOM, function()
+      for _, w in pairs(pl) do
+        if w.hole and Game():GetFrameCount() - w.hole < 40 then play("REP+ Portal Entity Enter") break end
+      end
+      ball, baby, hurt, ladder, pl = {}, {}, {}, {}, {}
+      -- YO LISTEN! (3.111, 0x6399e6): a tinted rock in the room
+      if #Isaac.FindByType(3, 111, -1, false, false) == 0 then return end
+      local room = Game():GetRoom()
+      for i = 0, room:GetGridSize() - 1 do
+        local g = room:GetGridEntity(i)
+        local t = g and g:GetType()
+        if (t == 4 or t == 22) and g.State ~= 2 then return play("REP+ Yolisten Chime") end
+      end
+    end)
+    -- a crawl space opens with 917 (0x727bd8): the stairs' sprite starts "Open Animation"
+    local stairs = {}
+    on(ModCallbacks.MC_POST_UPDATE, function()
+      local room = Game():GetRoom()
+      local key = Game():GetLevel():GetCurrentRoomIndex()
+      if stairs.key ~= key or room:GetFrameCount() < 2 then stairs = {key = key} end
+      if Game():GetFrameCount() % 5 ~= 0 then return end
+      for i = 0, room:GetGridSize() - 1 do
+        local g = room:GetGridEntity(i)
+        if g and g:GetType() == 18 then  -- the crawl space stairs
+          local o = g:GetSprite():IsPlaying("Open Animation")
+          if o and not stairs[i] then play("REP+ Godeeper Crawlspace Open") end
+          stairs[i] = o
+        end
+      end
+    end)
+  end
+  -- Camillo Jr. (230): REP+ waits 60 frames after its laser before the next wind-up (NPC+0xba0, 0x51a6e6); the
+  -- laser frame (sprite event "Shoot") goes to the native ANM2::Play hook, which holds the wind-up back.
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_NPC_UPDATE, 10000, function(_, npc)
+    if state ~= "ready" or npc.Type ~= 230 or not C.repplus then return end
+    if npc:GetSprite():IsEventTriggered("Shoot") then C.repplus("camillo", C.ptr(npc)) end
+  end)
+  do
+  -- More REP+ sounds:
+  --  * Brain (32) turning to a new direction (its pathfinder's MoveRandomlyAxisAligned vector changes, 0x512d11)
+  --    plays SOUND_BRAIN_MOVE (1080), frame delay 30; here when the main axis or sign of its velocity changes.
+  --  * Pride (52) in its attack state 8 plays SOUND_PRIDE_ZAP (903) at StateFrame 12 (0x47a46b), 8 frames before
+  --    its lasers.
+  --  * A tear with TEAR_HORN (Little Horn, bit 56) plays SOUND_LITTLEHORN_SHOOT (868) when it is fired (Entity_Tear
+  --    0x6670de).
+  --  * The Tick (trinket 53) plays SOUND_TICK_BURN (911) when it takes its bite out of the bosses of a boss room
+  --    (Entity_Player 0x771c9d); here on entering a boss room that is not cleared yet.
+  local brain_v1, pride_sf = {}, {}
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_NPC_UPDATE, 10000, function(_, npc)
+    if state ~= "ready" then return end
+    local h = GetPtrHash(npc)
+    if npc.Type == 32 then
+      local v = npc.Velocity
+      if v:LengthSquared() > 0.25 then
+        local dir = math.abs(v.X) >= math.abs(v.Y) and (v.X > 0 and 1 or 2) or (v.Y > 0 and 3 or 4)
+        local old = brain_v1[h]
+        if old and old ~= dir then
+          local id = Isaac.GetSoundIdByName("REP+ Brain Move")
+          if id and id > 0 then SFXManager():Play(id, 1, 30, false, 1, 0) end
+        end
+        brain_v1[h] = dir
+      end
+    elseif npc.Type == 52 then
+      local sf, old = npc.StateFrame, pride_sf[h]
+      if npc.State == 8 and sf >= 12 and old and old < 12 then rp_snd("REP+ Pride Zap") end
+      pride_sf[h] = npc.State == 8 and sf or -1
+    end
+  end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, 10000, function()
+    brain_v1, pride_sf = {}, {}
+    if state ~= "ready" then return end
+    local room = Game():GetRoom()
+    if room:GetType() ~= RoomType.ROOM_BOSS or room:IsClear() then return end
+    for i = 0, Game():GetNumPlayers() - 1 do
+      if Isaac.GetPlayer(i):HasTrinket(53) then rp_snd("REP+ Tick Burn") break end
+    end
+  end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_FIRE_TEAR, 10000, function(_, t)
+    if state == "ready" and TearFlags.TEAR_HORN and t:HasTearFlags(TearFlags.TEAR_HORN) then rp_snd("REP+ Littlehorn Shoot") end
+  end)
+  end
+  do
+  -- Shiny Rock (trinket 62): when tinted rocks (grid 4) and super secret rocks (22) glint, every 300 room frames in
+  -- 1.7.9b's GridEntity_Rock::Update (Switch 0x38f4ac), REP+ plays SOUND_ROCK_SHINE (1014, 0x70d429 / 0x719425).
+  -- REP+ glints every 150 frames at multiplier 3; the glint itself is 1.7.9b's, so the sound keeps its 300.
+  local function shiny_rock()
+    local room = Game():GetRoom()
+    if room:GetFrameCount() % 300 ~= 0 then return end
+    local has = false
+    for i = 0, Game():GetNumPlayers() - 1 do
+      if Isaac.GetPlayer(i):HasTrinket(62) then has = true break end
+    end
+    if not has then return end
+    for i = 0, room:GetGridSize() - 1 do
+      local g = room:GetGridEntity(i)
+      local t = g and g:GetType()
+      if (t == 4 or t == 22) and g.State ~= 2 then rp_snd("REP+ Rock Shine") return end
+    end
+  end
+  -- SOUND_BOSS_NEAR (1008, Room update 0x708c08): in a cleared room with a door to a boss room that is not cleared
+  -- (not Mother's or Mega Satan's), REP+ loops the monsters-next-door sound, fading in by 0.05 a frame, at
+  -- min(1, max(0.6, 200 / distance from the first player to that door)); without such a door it fades out and stops.
+  local near_fade = 0
+  local function boss_near()
+    local id = Isaac.GetSoundIdByName("REP+ Boss Near")
+    if not id or id <= 0 then return end
+    local sfx, room, level = SFXManager(), Game():GetRoom(), Game():GetLevel()
+    local door_pos
+    if room:IsClear() then
+      for slot = 0, 7 do
+        local d = room:GetDoor(slot)
+        if d and d.TargetRoomType == RoomType.ROOM_BOSS then
+          local desc = level:GetRoomByIdx(d.TargetRoomIndex)
+          local data = desc and desc.Data
+          if data and not desc.Clear and not (data.StageID == 0 and (data.Subtype == 88 or data.Subtype == 55)) then
+            door_pos = d.Position
+            break
+          end
+        end
+      end
+    end
+    local playing = sfx:IsPlaying(id)
+    if door_pos then
+      local dist = Isaac.GetPlayer(0).Position:Distance(door_pos)
+      if dist <= 0 then return end
+      local vol = math.min(1, math.max(0.6, 200 / dist))
+      if not playing then
+        sfx:Play(id, near_fade, 0, true, 1, 0)
+      else
+        near_fade = math.min(near_fade + 0.05, 1)
+        sfx:AdjustVolume(id, near_fade * vol)
+      end
+    elseif playing then
+      if near_fade >= 0.05 then
+        near_fade = near_fade - 0.05
+        sfx:AdjustVolume(id, near_fade)
+      else
+        sfx:Stop(id)
+      end
+    end
+  end
+  -- Boomerang (effect 1000.60): REP+ loops SOUND_BOOMERANG_LOOP (837) while one is out (started at its init
+  -- 0x5cea6f, restarted by its update if it stopped 0x5f535f) and stops it when none is left in the room (0x5d27bb).
+  local function boomerang()
+    local id = Isaac.GetSoundIdByName("REP+ Boomerang Loop")
+    if not id or id <= 0 then return end
+    local sfx, out = SFXManager(), #Isaac.FindByType(1000, 60, -1, false, false) > 0
+    local playing = sfx:IsPlaying(id)
+    if out and not playing then sfx:Play(id, 1, 2, true, 1, 0)
+    elseif not out and playing then sfx:Stop(id) end
+  end
+  -- Shop Restock Machine (slot 6.10), REP+ 1.9.7.9 fix "no double reroll when destroyed": 1.7.9b
+  -- Entity_Slot::TakeDamage (Switch 0x330228) restocks the shop at once and then, 2 times in 3, sets a countdown
+  -- (+0x410 = 7..13) that Entity_Slot::Update (0x329460, broken state 3 at +0x400) counts down to a second
+  -- ShopRestockFull. Here the countdown of a broken machine is cleared, so the shop is rerolled once.
+  local function restock_once()
+    for _, e in ipairs(Isaac.FindByType(6, 10, -1, false, false)) do
+      pcall(function()
+        local ep = C.ptr(e)
+        if ep and C.peek(ep, 0x400, "i32") == 3 and C.peek(ep, 0x410, "i32") > 0 then C.poke(ep, 0x410, "i32", 0) end
+      end)
+    end
+  end
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, 10000, function()
+    if state ~= "ready" then return end
+    shiny_rock()
+    boss_near()
+    boomerang()
+    restock_once()
+  end)
+  end
+  -- Enemy growls, rolled every update like REP+ (SFXManager::Play with frame delay 60): Knight (41) 1 in 100,
+  -- SOUND_KNIGHT_GROWL (1082) for variants 0 / 4, the Selfless one (1083) for 1 / 2 (0x5149f7); Floating Knight (254)
+  -- 1 in 100 (1084, 0x514a3a); Imp (259) while moving (State 4) 1 in 90 (1076, 0x52b375); Unborn (860) in its
+  -- idle state 3 1 in 90 (1089, 0x4dce96).
+  local GROWL = {
+    [41] = function(n) if n.Variant == 0 or n.Variant == 4 then return 100, "REP+ Knight Growl"
+      elseif n.Variant == 1 or n.Variant == 2 then return 100, "REP+ Selfless Knight Growl" end end,
+    [254] = function() return 100, "REP+ Floating Knight Growl" end,
+    [259] = function(n) if n.Variant == 0 and n.State == 4 then return 90, "REP+ Imp Growl" end end,
+    [860] = function(n) if n.State == 3 then return 90, "REP+ Unborn Growl" end end,
+  }
+  local growl_rng = RNG()
+  growl_rng:SetSeed(0x2a6b1c35, 35)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_NPC_UPDATE, 10000, function(_, npc)
+    if state ~= "ready" then return end
+    local g = GROWL[npc.Type]
+    if not g then return end
+    local n, name = g(npc)
+    if n and growl_rng:RandomInt(n) == 0 then
+      local id = Isaac.GetSoundIdByName(name)
+      if id and id > 0 then SFXManager():Play(id, 1, 60, false, 1, 0) end
+    end
+  end)
+  -- Shot sounds REP+ plays right after the boss fires its projectiles: Pin / Frail (62) SOUND_PIN_SPIT (935,
+  -- 0x477ed1), Gish (43.1) SOUND_GISH_SPIT (938, 0x46d485), Imp (259) SOUND_IMP_SHOOT (1077, 0x52bfd1); here on the
+  -- first update of a projectile from that enemy, once per enemy and frame.
+  -- More boss sounds from the REP+ exe:
+  --  * Mask of Infamy (97) turning mad when its heart is gone (State 9, 0x4627a8) plays SOUND_MASKINFAMY_MAD (954) once.
+  --  * Death's horse (66.20) plays SOUND_DEATH_HORSE_ATTACK (930) when Death spawns it (0x45aebe) and
+  --    SOUND_DEATH_HORSE_WOOSH (931) once per dash when it passes within 150 x of the nearest player (0x45b555; the
+  --    flag is cleared at the dash start and when it wraps round the room).
+  --  * Forsaken's (403) brimstone (laser variant 1) loops SOUND_FORSAKEN_LASER (971, 0x978a96) while it lasts.
+  local mask_state, horse = {}, {}
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_NPC_UPDATE, 10000, function(_, npc)
+    if state ~= "ready" then return end
+    local h = GetPtrHash(npc)
+    if npc.Type == 97 then
+      if npc.State == 9 and mask_state[h] and mask_state[h] ~= 9 then rp_snd("REP+ Maskinfamy Mad") end
+      mask_state[h] = npc.State
+    elseif npc.Type == 66 and npc.Variant == 20 then
+      local hs = horse[h]
+      if not hs then
+        hs = {x = npc.Position.X}
+        horse[h] = hs
+        rp_snd("REP+ Death Horse Attack")
+      end
+      local x = npc.Position.X
+      if math.abs(x - hs.x) > 200 or (npc:GetSprite():IsPlaying("Dash") and npc:GetSprite():GetFrame() == 0) then
+        hs.done = false
+      end
+      hs.x = x
+      local pl = Game():GetNearestPlayer(npc.Position)
+      if pl and not hs.done and math.abs(x - pl.Position.X) < 150 then
+        hs.done = true
+        rp_snd("REP+ Death Horse Whoosh")
+      end
+    end
+  end)
+  local forsaken_laser = nil
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, 10000, function()
+    mask_state, horse = {}, {}
+    if forsaken_laser then
+      local id = Isaac.GetSoundIdByName("REP+ Forsaken Laser")
+      if id and id > 0 then SFXManager():Stop(id) end
+      forsaken_laser = nil
+    end
+  end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_LASER_UPDATE, 10000, function(_, l)
+    if state ~= "ready" or l.Variant ~= 1 then return end
+    local sp = l.SpawnerEntity
+    if not sp or sp.Type ~= 403 then return end
+    local id = Isaac.GetSoundIdByName("REP+ Forsaken Laser")
+    if not id or id <= 0 then return end
+    local sfx = SFXManager()
+    if l:IsDead() or (l.Timeout or 1) <= 0 then
+      sfx:Stop(id); forsaken_laser = nil
+    elseif not sfx:IsPlaying(id) then
+      sfx:Play(id, 1, 2, true, 1, 0); forsaken_laser = GetPtrHash(l)
+    end
+  end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_ENTITY_REMOVE, 10000, function(_, e)
+    if forsaken_laser and GetPtrHash(e) == forsaken_laser then
+      local id = Isaac.GetSoundIdByName("REP+ Forsaken Laser")
+      if id and id > 0 then SFXManager():Stop(id) end
+      forsaken_laser = nil
+    end
+  end, 7)
+  -- Monstro's Lung (229): when the charged burst goes (REP+ 0xa08b54, after the shots loop) SOUND_MONSTRO_LUNG_BARF
+  -- (891) plays; here when a player with it fires 4 or more tears in one frame.
+  local lung_n, lung_fr = {}, -1
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_FIRE_TEAR, 10000, function(_, t)
+    if state ~= "ready" then return end
+    local p = t.SpawnerEntity and t.SpawnerEntity:ToPlayer()
+    if not p or not p:HasCollectible(229, false) then return end
+    local fr = Game():GetFrameCount()
+    if fr ~= lung_fr then lung_n, lung_fr = {}, fr end
+    local h = GetPtrHash(p)
+    lung_n[h] = (lung_n[h] or 0) + 1
+    if lung_n[h] == 4 then rp_snd("REP+ Monstro Lung Barf") end
+  end)
+  -- Monstro's Lung charge full (REP+ 0xa08589): SOUND_MONSTRO_LUNG_CHARGE (896) plays once. Switch: Player+0x1758 are the
+  -- weapon slots (the character's own is the second), Weapon: charge f32 +0x20, fire delay +0x1c, flags +0x3c;
+  -- Weapon_MonstrosLung::GetMaxCharge (0x4ba9a4) = delay * (2.5 with flag 1, else 1).
+  do
+    local lung_full, vt = {}, C.sym("_ZTVN15IsaacRepentance19Weapon_MonstrosLungE")
+    vt = vt and C.offset(vt, 0x10)
+    local function charged(p)
+      local ep = C.ptr(p)
+      for o = 0x1758, 0x1770, 8 do
+        local w = ep and C.peek(ep, o, "p")
+        if w and w ~= 0 and C.peek(w, 0, "p") == vt then
+          local mx = math.max(C.peek(w, 0x1c, "f32"), 0.001) * (C.peek(w, 0x3c, "i32") & 1 ~= 0 and 2.5 or 1)
+          if C.peek(w, 0x20, "f32") >= mx then return true end
+        end
+      end
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PEFFECT_UPDATE, 10000, function(_, p)
+      if state ~= "ready" or not vt or not p:HasCollectible(229, false) then return end
+      local ok, full = pcall(charged, p)
+      local h = GetPtrHash(p)
+      if ok and full and not lung_full[h] then rp_snd("REP+ Monstro Lung Charge") end
+      lung_full[h] = ok and full or nil
+    end)
+  end
+  local SHOT_SND = {[62] = "REP+ Pin Spit", [43] = "REP+ Gish Spit", [259] = "REP+ Imp Shoot"}
+  local shot_done = {}
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PROJECTILE_UPDATE, 10000, function(_, pr)
+    if state ~= "ready" or pr.FrameCount > 1 then return end
+    local sp = pr.SpawnerEntity
+    local name = sp and SHOT_SND[sp.Type]
+    if not name or (sp.Type == 43 and sp.Variant ~= 1) then return end
+    local key, fr = GetPtrHash(sp), Game():GetFrameCount()
+    if shot_done[key] == fr then return end
+    shot_done[key] = fr
+    rp_snd(name)
+  end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, 10000, function() shot_done = {} end)
   -- Abyss locusts (3.231, SubType = the item): REP+ rewrote locusts.xml. The parts 1.7.9b's parser knows (count,
   -- scale, speed, damage, plain tear flags, colours, png gfx) are in the mod's resources-dlc3/locusts.xml
   -- (tools/repplus/gen_locusts.py); the REP+ anm2 sprites ("anm2=locust_bomb.anm2&animation=locust_bomb&
@@ -2138,6 +3301,130 @@
     sp:LoadGraphics()
     sp:Play(g.anim or sp:GetDefaultAnimation(), true)
   end, 231)
+  -- Telekinesis / The Soul locusts (locustFlags 9): REP+'s locust update (0x6488d8) pushes enemy shots within 40 away
+  -- from the locust every frame, by (80 - distance) * Random * 0.1 + 0.05
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_FAMILIAR_UPDATE, 10000, function(_, f)
+    if state ~= "ready" then return end
+    local r = f:GetData().rp_lrow
+    if not r or not r.lf or r.lf & 0x200 == 0 then return end
+    local rng = f:GetDropRNG()
+    for _, p in ipairs(Isaac.FindInRadius(f.Position, 40, EntityPartition.BULLET)) do
+      local d = p.Position - f.Position
+      local len = d:Length()
+      local k = (80 - len) * rng:RandomFloat() * 0.1 + 0.05
+      if len > 0 then p.Velocity = p.Velocity + d * (k / len) end
+    end
+  end, 231)
+  -- Locusts that strike together (locustFlags 2, mask 4: Inner Eye, Mutant Spider, 20/20...). A locust that starts its dash makes the
+  -- player's other locusts wait max(3, 10 - n / 2) frames (Switch ai_abyss_locust 0xccf34..0xcd108); REP+ (0x647b9d) leaves out the pairs
+  -- where both have the flag, so these dash on the same frame. Here, right after the dash began: the wait is taken back.
+  do
+    local function flagged(f)
+      local r = f:GetData().rp_lrow
+      return r and r.lf and r.lf & 4 ~= 0
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_FAMILIAR_UPDATE, 10000, function(_, f)
+      if state ~= "ready" then return end
+      local d = f:GetData()
+      local before, now = d.rp_lwait, f.FireCooldown
+      d.rp_lwait = now
+      if now ~= -1 or not before or before < 0 then return end
+      local own, owner, others = flagged(f), GetPtrHash(f.Player), {}
+      local n = own and 0 or 1
+      for _, e in ipairs(Isaac.FindByType(3, 231)) do
+        local o = e:ToFamiliar()
+        if GetPtrHash(o) ~= GetPtrHash(f) and o.Player and GetPtrHash(o.Player) == owner then
+          others[#others + 1] = o
+          if not (own and flagged(o)) then n = n + 1 end
+        end
+      end
+      for _, o in ipairs(others) do
+        local od = o:GetData()
+        local was = od.rp_lwait
+        if own and was and o.FireCooldown > was then
+          o.FireCooldown = flagged(o) and was or math.max(was, 3, 10 - n // 2)
+        end
+        od.rp_lwait = o.FireCooldown
+      end
+    end, 231)
+  end
+  -- Mom's Knife locusts (locustFlags 6, mask 0x40): REP+'s locust init (0x6492b2) spawns a Mom's Knife (entity 8)
+  -- with the locust as parent, half the locust's sprite scale, pointing where the locust flies (Rotation = velocity
+  -- angle), and keeps it on the locust. A real knife with a familiar parent other than Incubus is untested on the
+  -- Switch build, so here the knife is drawn on the locust (008.000_Moms Knife.anm2, sprite rotation = angle - 90 as
+  -- in Entity_Knife::Update 0xec37c) and its blade hits enemies as a held knife does (the same code in both
+  -- games, Switch 0xf2748 / REP+ 0x97d8b9): 30 units in front, radius 8, every 3 frames (0xee950), twice the damage of
+  -- the owner's knife hit.
+  do
+    local KNIFE_ANM = "gfx/008.000_Moms Knife.anm2"
+    local knife_spr
+    local function is_knife(f)
+      local r = f:GetData().rp_lrow
+      return r and r.lf and r.lf & 0x40 ~= 0
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_FAMILIAR_UPDATE, 10000, function(_, f)
+      if state ~= "ready" or not is_knife(f) then return end
+      local d = f:GetData()
+      local v = f.Velocity
+      if v:LengthSquared() > 0.01 then d.rp_kangle = v:GetAngleDegrees() end
+      if f.FrameCount % 3 ~= 0 or not f.Player then return end
+      local tip = f.Position + Vector.FromAngle(d.rp_kangle or 0) * 30
+      local dmg = 2 * f.Player:GetTearHitParams(4, 1, 1, nil).TearDamage
+      if dmg <= 0 then return end
+      for _, e in ipairs(Isaac.FindInRadius(tip, 8, EntityPartition.ENEMY)) do
+        if e:IsVulnerableEnemy() and e:IsActiveEnemy(false) then e:TakeDamage(dmg, 0, EntityRef(f), 0) end
+      end
+    end, 231)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_FAMILIAR_RENDER, 10000, function(_, f, off)
+      if state ~= "ready" or not is_knife(f) then return end
+      if knife_spr == nil then
+        knife_spr = Sprite()
+        knife_spr:Load(KNIFE_ANM, true)
+        if not knife_spr:IsLoaded() then knife_spr = false return end
+        knife_spr:Play(knife_spr:GetDefaultAnimation(), true)
+      end
+      if not knife_spr then return end
+      knife_spr.Rotation = (f:GetData().rp_kangle or 0) - 90
+      knife_spr.Scale = f.SpriteScale * 0.5
+      local at = f.Position + f.PositionOffset + Vector.FromAngle(f:GetData().rp_kangle or 0) * 30
+      knife_spr.Color = f.Color
+      knife_spr:Render(Isaac.WorldToScreen(at) + (off or Vector.Zero), Vector.Zero, Vector.Zero)
+    end, 231)
+  end
+  -- Beggar locusts (locustFlags 18: Bum Friend, Dark Bum, Bumbo, Key Bum, Lil Portal). REP+'s locust update
+  -- (0x648032) collides the locust with every pickup within its Size: hearts, coins, batteries, bombs, keys, pills,
+  -- cards, trinkets, grab bags and poops (variants 10/20/90/40/30/70/300/350/69/41/42) that are not shop items.
+  -- Entity_Pickup::handle_collision 0x6ed00e then feeds the locust (0x6473e0): up to 25 pickups are eaten (picked up
+  -- for nobody), every one adds 0.25 to its hit (0x628dde), and the spritesheet (layer 0) is
+  -- gfx/familiar/locusts/hungry_<eaten / 5>.png (hungry_0 from the start, 0x60f7c5).
+  local BUM_EATS = {[10] = true, [20] = true, [90] = true, [40] = true, [30] = true, [70] = true, [300] = true,
+    [350] = true, [69] = true, [41] = true, [42] = true}
+  local function bum_sheet(f, n)
+    local sp = f:GetSprite()
+    sp:ReplaceSpritesheet(0, "gfx/familiar/locusts/hungry_" .. (n // 5) .. ".png")
+    sp:LoadGraphics()
+  end
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_FAMILIAR_UPDATE, 10000, function(_, f)
+    if state ~= "ready" then return end
+    local d = f:GetData()
+    local r = d.rp_lrow
+    if not r or not r.lf or r.lf & 0x40000 == 0 then return end
+    if not d.rp_eat then d.rp_eat = 0; bum_sheet(f, 0) end
+    if d.rp_eat >= 25 then return end
+    for _, e in ipairs(Isaac.FindInRadius(f.Position, f.Size, EntityPartition.PICKUP)) do
+      local pk = e:ToPickup()
+      if pk and BUM_EATS[pk.Variant] and not pk:IsShopItem() and (pk.Wait or 0) <= 0 and not pk:IsDead()
+          and not pk:GetData().rp_eaten then
+        pk:GetData().rp_eaten = true
+        d.rp_eat = d.rp_eat + 1
+        if d.rp_eat % 5 == 1 or d.rp_eat == 25 then bum_sheet(f, d.rp_eat) end
+        pk:GetSprite():Play("Collect", true)
+        pk:PlayPickupSound()
+        pk:Die()
+        if d.rp_eat >= 25 then break end
+      end
+    end
+  end, 231)
   -- Abyss locust damage by the item's quality (REP+ 1.9.7.9 Abyss rework): REP+ sets the locust's item config on
   -- init (0x630ec7, GetCollectible(SubType)) and its hit (0x628a73) multiplies the damage by 0.5 / 0.75 / 1 / 1.5 / 2
   -- for quality 0-4; the Apollyon's Best Friend locust counts as quality 3 (0x64bb60: trinket 186). 1.7.9b hits
@@ -2155,7 +3442,8 @@
     -- Flag 2 (Chaos, 3 Dollar Bill...) adds one of 22 effects (Random()%22, table 0x62ab0c): 17 tear effects, then
     -- explosion, fart, butter bean fart, one of the 4 creeps, Black Powder. The tear effects are done here with the
     -- status-effect calls of the Lua API; homing / shielded / bone / Jacob's Ladder / coal ones have no hit effect here.
-    -- Flags 4 / 64 / 512 / 262144 (duplicate locusts, Mom's Knife, Telekinesis, bums) are not in this function.
+    -- Flags 4 / 64 / 512 / 262144 (duplicate locusts, Mom's Knife, Telekinesis, bums) are not in this function
+    -- (512 and 262144 are done above).
     local NO_REROLL = {[1] = true, [17] = true, [33] = true, [245] = true, [292] = true, [960] = true, [965] = true}
     local CREEP_COLOR = {[0x2000] = nil, [0x4000] = {0, 0, 0, 1, 2.2, 2.2, 0}, [0x8000] = {1, 1, 1, 1, 0.8, -1, -1},
       [0x10000] = {0, 0, 0, 1, 0.6, 0.6, 2.2}}
@@ -2263,10 +3551,10 @@
       local f = src.Entity
       if not f then return end
       if flags & 4 == 0 then locust_fx(f, e, amt) end
-      local m = locust_mult(f.SubType)
-      if m == 1 then return end
+      local m, fed = locust_mult(f.SubType), (f:GetData().rp_eat or 0) * 0.25
+      if m == 1 and fed == 0 then return end
       busy = true
-      e:TakeDamage(amt * m, flags, src, cd)
+      e:TakeDamage(amt * m + fed, flags, src, cd)
       busy = false
       return false
     end)
@@ -2496,13 +3784,15 @@
   end, 510)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_NPC_UPDATE, -10000, function(_, n)
     if state ~= "ready" or not n:HasEntityFlags(EntityFlag.FLAG_FRIENDLY) then return end
-    if deli_pending >= 0 and n:IsBoss() and Game():GetFrameCount() - deli_pending <= 3 and not deli then
+    local now = Game():GetFrameCount()
+    if deli_pending >= 0 and n:IsBoss() and now >= deli_pending and now - deli_pending <= 3 and not deli then
       deli = {ent = n, t = n.Type, v = n.Variant, s = n.SubType, flags = n:GetEntityFlags()}
       deli_pending = -1
     end
     local b = deli_live()
     if b and GetPtrHash(n) == GetPtrHash(b) then
       deli.t, deli.v, deli.s, deli.hp = n.Type, n.Variant, n.SubType, n.HitPoints
+      if n.Type == 407 then C.repplus("hush", C.ptr(n)) end
       return
     end
     local sp = n.SpawnerEntity
@@ -2514,9 +3804,10 @@
   end)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NPC_DEATH, -10000, function(_, n)
     local b = deli and deli.ent
-    if b and GetPtrHash(n) == GetPtrHash(b) then deli = nil end
+    if b and GetPtrHash(n) == GetPtrHash(b) then deli = nil C.repplus("hush", nil) end
   end)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function()
+    C.repplus("hush", nil)
     if state ~= "ready" or not deli or not deli.hp then return end
     if deli_live() then return end
     local pl = Isaac.GetPlayer(0)
@@ -2587,30 +3878,54 @@
     if Game():GetFrameCount() <= lh_spider_until and lh_pos and n.Position:Distance(lh_pos) < 80 then n:Remove() end
   end, 85)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function() lh_open = {} end)
-  -- Lil Portal (3.232), part of the REP+ rework (wiki): the portal opens after 1 + stage pickups, the 4 sizes are
-  -- spread over that count, damage 2 x size. Switch 1.7.9b ai_chubby (0xb44f4, 0xb46e0): each eaten pickup adds
-  -- 100 to Coins (+0xd8c), size = min(Coins / 100, 3), contact damage 2 + 2 x size (= 2 x size counted from 1),
-  -- portal when Coins >= 301. Here Coins is rewritten each update from our own pickup count, so the engine shows
-  -- the REP+ size and opens the portal at the REP+ count. The bedroom and hiding the familiar are below.
-  local lp = {}  -- GetPtrHash(familiar) -> {n = pickups, set = Coins we wrote}
+  -- Lil Portal (3.232), REP+ Entity_Familiar chubby AI 0x61dec0: a pickup is worth 100 Coins (+0xd7c); the portal
+  -- opens at min((stage + 1) * 100, 1200) Coins, only in a cleared room (0x61ed47), once per floor for all of them
+  -- (Level+0x188f8) and not in the crawl space, black market, secret shop, angel shop or the bedroom (0x61ed97).
+  -- Size 0..3: in flight Coins / (threshold / 4), damage 2 + 2 x size (0x61dfa2); at rest it is drawn with
+  -- Coins / (min(stage * 200, 1200) / 4) (0x61ef0c). Since 1.9.7.22 (0x622d00) opening the portal keeps the Coins, so
+  -- the size and the damage stay, and SubType 1 makes the familiar leave pickups alone for the rest of the floor
+  -- (0x622f6f in flight, 0x6f86f2 at rest). The pickups are kept on the next floor, which then only asks for the
+  -- difference. Switch 1.7.9b ai_chubby (0xb44f4, 0xb46e0): each eaten pickup adds 100 to Coins
+  -- (+0xd8c), size = min(Coins / 100, 3), damage 2 + 2 x size, portal when Coins >= 301 in any room. Here Coins is
+  -- rewritten each update from our own pickup count, so the engine shows the REP+ size and opens the portal at the
+  -- REP+ count. The bedroom is below.
+  local lp = {}  -- GetPtrHash(familiar) -> {n = pickups, set = Coins we wrote, open = the engine may open the portal}
+  local lp_done = {}  -- InitSeed of a familiar that opened its portal on this floor (REP+ SubType 1)
+  local lp_opened = false  -- a portal was opened on this floor
+  local LP_NO_ROOM = {[-3] = true, [-4] = true, [-6] = true, [-13] = true, [-18] = true}
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_FAMILIAR_UPDATE, -10000, function(_, f)
     if state ~= "ready" then return end
     local h = GetPtrHash(f)
     local t = lp[h]
     if not t then t = {n = 0, set = f.Coins}; lp[h] = t end
+    local g = Game()
+    local level = g:GetLevel()
     if t.open then  -- waiting for the engine to open the portal (it then sets Coins to 0)
-      if f.Coins < 301 then t.open, t.n, t.set = false, 0, f.Coins else f.Coins = 400 end
+      if f.Coins < 301 then
+        t.open, t.set, lp_opened, lp_done[f.InitSeed] = false, f.Coins, true, true
+      elseif lp_opened or not g:GetRoom():IsClear() or LP_NO_ROOM[level:GetCurrentRoomIndex()] then
+        t.open, t.set = false, f.Coins
+      else
+        f.Coins = 400
+        return
+      end
+    end
+    local d = f.Coins - t.set
+    if d >= 100 and not lp_done[f.InitSeed] then t.n = t.n + d // 100 end
+    local stage = level:GetStage()
+    local need = math.min(1 + stage, 12)
+    if t.n >= need and not lp_opened and g:GetRoom():IsClear() and not LP_NO_ROOM[level:GetCurrentRoomIndex()] then
+      t.open = true
+      f.Coins = 400
       return
     end
-    if f.Coins < t.set then t.n, t.set = 0, f.Coins end
-    local d = f.Coins - t.set
-    if d >= 100 then t.n = t.n + d // 100 end
-    local need = 1 + Game():GetLevel():GetStage()
-    if t.n >= need then t.open = true; f.Coins = 400; return end
-    t.set = math.min(3, t.n * 4 // need) * 100
+    local flying = (C.peek(f, 0xd60, "i32") or 0) < 0
+    t.set = math.min(3, flying and t.n * 4 // need or t.n * 2 // math.min(stage, 6)) * 100
     f.Coins = t.set
   end, 232)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_LEVEL, -10000, function() lp = {} end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_PICKUP_COLLISION, -10000, function(_, _, other)
+    if state == "ready" and other and other.Type == 3 and other.Variant == 232 and lp_done[other.InitSeed] then return true end
+  end)
   -- Launch by double tap (REP+, wiki: "The portal will launch itself forward after double-tapping"): Switch
   -- 1.7.9b ai_chubby launches whenever its owner shoots (Familiar+0xd60 goes from >= 0 to -1, the flight state,
   -- with speed 10 in the fire direction, checked on the console). A launch is let through only within a few
@@ -2650,7 +3965,7 @@
     f.Velocity = Vector.Zero
   end, 232)
   -- Lil Portal bedroom (REP+ Room::Init 0x803756, off-grid room ROOM_LIL_PORTAL_IDX -20, backdrop 62). The portal
-  -- the familiar opens leads there instead of to a random room, and the familiar is gone for the rest of the floor.
+  -- the familiar opens leads there instead of to a random room.
   -- Switch 1.7.9b has no room -20 and no backdrop 62: the debug room -3 gets the start room's layout, and the
   -- backdrop config slot 55 (reserved, unused) is given portal_bedroom.png with the REP+ backdrops.xml values
   -- (walls 1, wall variants 4, floors 1, floor variants 1; Switch config entries 0x148 apart at Backdrop+0x1e0,
@@ -2665,7 +3980,8 @@
   -- three when unlocked), bottom left a Lil Battery 5.90 when roll % 4 == 0.
   -- Room -3 is per level on Switch: its pickups are snapshotted and put back on later floors.
   local BED_IDX, BED_SUB, BED_BACKDROP = -3, 997, 55
-  local bed = {prev = nil, go = false, hidden = {}, filled = false, level = 0, snap = nil, snap_level = -1}
+  local bed = {prev = nil, go = false, filled = false, level = 0, snap = nil, snap_level = -1,
+    STATE = setmetatable({Name = NAME .. "-portal"}, Mod_mt)}
   -- the room keeps its contents for the run (wiki): Switch room -3 is rebuilt each floor, so the pickups in it
   -- are noted while Isaac is there and put back when he comes in on a later floor (opened chests, empty
   -- pedestals and shop items are not kept)
@@ -2687,18 +4003,16 @@
     if not r or not init or not new then return end
     local b = C.offset(r, 0x1fe0)
     local e = C.offset(b, 0x1e0 + 0x148 * BED_BACKDROP)
-    if not bed.gfx then
-      local path = "gfx/backdrop/portal_bedroom.png"
-      local m = C.call(new, "pi", 48)
-      if not m then return end
-      for i = 1, #path do C.poke(m, i - 1, "u8", path:byte(i)) end
-      C.poke(m, #path, "u8", 0)
-      bed.gfx = m
-    end
-    -- the old string of the reserved slot is left allocated (written once per bedroom entry, same values)
+    -- a new string for every entry: the engine frees the slot's string when the room config is loaded again (new or
+    -- continued run), so memory kept from an earlier entry may already hold another file name
+    local path = "gfx/backdrop/portal_bedroom.png"
+    local gfx = C.call(new, "pi", 48)
+    if not gfx then return end
+    for i = 1, #path do C.poke(gfx, i - 1, "u8", path:byte(i)) end
+    C.poke(gfx, #path, "u8", 0)
     C.poke(e, 0, "i64", 0x31)
     C.poke(e, 8, "i64", 31)
-    C.poke(e, 16, "p", bed.gfx)
+    C.poke(e, 16, "p", gfx)
     C.poke(e, 0x60, "i32", 1); C.poke(e, 0x64, "i32", 4); C.poke(e, 0x68, "i32", 1); C.poke(e, 0x6c, "i32", 1)
     C.call(init, "_pib", b, BED_BACKDROP, true)
   end
@@ -2736,58 +4050,8 @@
     x = bed_roll(x)
     if x % 4 == 0 then spawn(5, 90, 0, 106) end
   end
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_INIT, -10000, function(_, e)
-    if state ~= "ready" or e.SubType < 900 or Game():GetLevel():GetCurrentRoomIndex() == BED_IDX then return end
-    -- the familiar's portal: ai_chubby (0xb45b4..0xb469c) spawns it right after clearing Coins, while our
-    -- counter above still waits for that (t.open)
-    local f
-    for _, x in ipairs(Isaac.FindByType(3, 232, -1, false, false)) do
-      local t = lp[GetPtrHash(x)]
-      if t and t.open then f = x end
-    end
-    if not f then return end
-    e.SubType = BED_SUB
-    bed.hidden[f.InitSeed] = true
-  end, 161)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_UPDATE, -10000, function(_, e)
-    if state ~= "ready" or e.SubType ~= BED_SUB or bed.go then return end
-    for i = 0, Game():GetNumPlayers() - 1 do
-      local p = Isaac.GetPlayer(i)
-      if p and p.EntityCollisionClass == 0 and p.Position:Distance(e.Position) < 40 then
-        local lv = Game():GetLevel()
-        local d, start = lv:GetRoomByIdx(BED_IDX), lv:GetRoomByIdx(lv:GetStartingRoomIndex())
-        if not (d and start and start.Data) then return end
-        d.Data = start.Data
-        bed.prev, bed.go = lv:GetCurrentRoomIndex(), true
-        Game():StartRoomTransition(BED_IDX, Direction.NO_DIRECTION, 16, p)
-        return
-      end
-    end
-  end, 161)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_FAMILIAR_UPDATE, -10001, function(_, f)
-    if state ~= "ready" or not bed.hidden[f.InitSeed] then return end
-    f.Visible = false
-    f.EntityCollisionClass = 0
-    f.Coins = 0
-  end, 232)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_FAMILIAR_COLLISION, -10000, function(_, f)
-    if state == "ready" and bed.hidden[f.InitSeed] then return true end
-  end, 232)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_LEVEL, -10000, function()
-    bed.hidden, bed.go, bed.level = {}, false, bed.level + 1
-  end)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, function()
-    if state ~= "ready" or not bed.filled or Game():GetLevel():GetCurrentRoomIndex() ~= BED_IDX then return end
-    if Game():GetFrameCount() % 10 == 0 then bed_snapshot() end
-  end)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_GAME_STARTED, -10000, function(_, cont)
-    if not cont then bed.filled, bed.prev, bed.snap, bed.snap_level = false, nil, nil, -1 end
-  end)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function()
-    if state ~= "ready" then return end
-    local lv = Game():GetLevel()
-    if lv:GetCurrentRoomIndex() ~= BED_IDX or not bed.go then bed.go = false; return end
-    bed.go = false
+  local function bed_enter()
+    bed.error = false
     pcall(bed_backdrop)
     for i = 0, Game():GetNumPlayers() - 1 do
       local p = Isaac.GetPlayer(i)
@@ -2813,12 +4077,125 @@
       if not ok then C.log("isaac-repplus: Lil Portal bedroom: " .. tostring(err)) end
       bed_snapshot()
     end
+  end
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_INIT, -10000, function(_, e)
+    if state ~= "ready" or e.SubType < 900 or Game():GetLevel():GetCurrentRoomIndex() == BED_IDX then return end
+    -- the familiar's portal: ai_chubby (0xb45b4..0xb469c) spawns it right after clearing Coins, while our
+    -- counter above still waits for that (t.open)
+    local f
+    for _, x in ipairs(Isaac.FindByType(3, 232, -1, false, false)) do
+      local t = lp[GetPtrHash(x)]
+      if t and t.open then f = x end
+    end
+    if not f then return end
+    -- the engine marks the random room it chose as linked to a portal (RoomDescriptor.FLAG_PORTAL_LINKED)
+    local far = Game():GetLevel():GetRoomByIdx(e.SubType - 1000)
+    if far then far.Flags = far.Flags & ~(1 << 17) end
+    e.SubType = BED_SUB
+  end, 161)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_UPDATE, -10000, function(_, e)
+    if state ~= "ready" or e.SubType ~= BED_SUB or bed.go then return end
+    for i = 0, Game():GetNumPlayers() - 1 do
+      local p = Isaac.GetPlayer(i)
+      if p and p.EntityCollisionClass == 0 and p.Position:Distance(e.Position) < 40 then
+        local lv = Game():GetLevel()
+        local d, start = lv:GetRoomByIdx(BED_IDX), lv:GetRoomByIdx(lv:GetStartingRoomIndex())
+        if not (d and start and start.Data) then return end
+        d.Data = start.Data
+        bed.prev, bed.go = lv:GetCurrentRoomIndex(), true
+        Game():StartRoomTransition(BED_IDX, Direction.NO_DIRECTION, 16, p)
+        return
+      end
+    end
+  end, 161)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_LEVEL, -10000, function()
+    lp_done, bed.go, bed.level, lp_opened = {}, false, bed.level + 1, false
+    for _, t in pairs(lp) do t.open = false end
+  end)
+  -- R Key: the bedroom is new again (wiki)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_ITEM, -10000, function()
+    if state == "ready" then bed.filled, bed.snap, bed.snap_level = false, nil, -1 end
+  end, 636)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, function()
+    if state ~= "ready" or not bed.filled or Game():GetLevel():GetCurrentRoomIndex() ~= BED_IDX then return end
+    if Game():GetFrameCount() % 10 == 0 then bed_snapshot() end
+    -- a trapdoor dug in the bedroom leads to the I AM ERROR room (REP+ 0x727f89: the jump, then the room with a
+    -- pixelated transition). The engine starts the next floor in the same update as the touch, so the jump is begun
+    -- here one step before it, with the trapdoor shut.
+    if bed.error then return end
+    local room = Game():GetRoom()
+    for idx = 0, room:GetGridSize() - 1 do
+      local g = room:GetGridEntity(idx)
+      if g and g:GetType() == GridEntityType.GRID_TRAPDOOR and g.State == 1 then
+        for i = 0, Game():GetNumPlayers() - 1 do
+          local p = Isaac.GetPlayer(i)
+          if p.Position:Distance(g.Position) < 28 then
+            bed.error, g.State = true, 0
+            p:AnimateTrapdoor()
+            Game():StartRoomTransition(GridRooms.ROOM_ERROR_IDX, Direction.NO_DIRECTION, RoomTransitionAnim.PIXELATION, p)
+            return
+          end
+        end
+      end
+    end
+  end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_GAME_STARTED, -10000, function(_, cont)
+    if not cont then
+      bed.filled, bed.prev, bed.snap, bed.snap_level, lp_opened, lp, lp_done = false, nil, nil, -1, false, {}, {}
+      return
+    end
+    -- a continued run: the familiars in their order, the room's contents
+    if not bed.STATE:HasData() then return end
+    local head, fams, room = bed.STATE:LoadData():match("^([^;]*);([^;]*);([^;]*)$")
+    local seed, opened, filled, prev = (head or ""):match("^(%d+),(%d),(%d),(%-?%d+)$")
+    if tonumber(seed) ~= Game():GetSeeds():GetStartSeed() then return end
+    lp_opened, bed.filled, bed.prev = opened == "1", filled == "1", tonumber(prev)
+    lp, lp_done = {}, {}
+    local list, i = Isaac.FindByType(3, 232, -1, false, false), 0
+    for n, done in fams:gmatch("(%d+):(%d)") do
+      i = i + 1
+      local f = list[i] and list[i]:ToFamiliar()
+      if f then
+        lp[GetPtrHash(f)] = {n = tonumber(n), set = f.Coins}
+        if done == "1" then lp_done[f.InitSeed] = true end
+      end
+    end
+    if bed.filled then
+      bed.snap, bed.snap_level = {}, -1
+      for v, st, x, y in room:gmatch("(%d+):(%d+):(%-?%d+):(%-?%d+)") do
+        bed.snap[#bed.snap + 1] = {tonumber(v), tonumber(st), tonumber(x), tonumber(y)}
+      end
+    end
+    -- the run was left in the bedroom: the engine rebuilds room -3 as a plain start room
+    if Game():GetLevel():GetCurrentRoomIndex() == BED_IDX then bed_enter() end
+  end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_GAME_EXIT, -10000, function(_, keep)
+    if state ~= "ready" or not keep then return end
+    local fams, room = {}, {}
+    for _, e in ipairs(Isaac.FindByType(3, 232, -1, false, false)) do
+      local t = lp[GetPtrHash(e)]
+      fams[#fams + 1] = string.format("%d:%d", t and t.n or 0, lp_done[e.InitSeed] and 1 or 0)
+    end
+    for _, x in ipairs(bed.snap or {}) do
+      room[#room + 1] = string.format("%d:%d:%.0f:%.0f", x[1], x[2], x[3], x[4])
+    end
+    if #fams == 0 and not bed.filled and not bed.STATE:HasData() then return end
+    bed.STATE:SaveData(string.format("%d,%d,%d,%d;%s;%s", Game():GetSeeds():GetStartSeed(), lp_opened and 1 or 0,
+      bed.filled and 1 or 0, bed.prev or 84, table.concat(fams, ","), table.concat(room, ",")))
+  end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function()
+    if state ~= "ready" then return end
+    local lv = Game():GetLevel()
+    if lv:GetCurrentRoomIndex() ~= BED_IDX or not bed.go then bed.go = false; return end
+    bed.go = false
+    bed_enter()
   end)
   -- Flat File (151) golden / Mom's Box, REP+ (wiki: "Bosses spike attacks, Grudge, and Ball and Chain have their
   -- spikes retracted"). REP+ NPC updates ask FirstTrinketOwner(151) and its multiplier > 1 (Grudge 0x4e7eee,
   -- Ball and Chain 0x4f60ec, Singe's ball 0x58dd64) and on a change swap spritesheet 0 to *_retracted.png
   -- (shipped from REP+ afterbirthp.a) and set CollisionDamage 0 (else Grudge / Ball and Chain 2.0, ball 1.0).
-  -- Not done: the 0x5ce71d effect ("SummonWombDisabled" animation, not in the 1.7.9b anm2).
+  -- Spike Effect (1000.55, a boss's spikes on the floor; .22 0x5d85ee, 0x5fd12d): comes up as "SummonWombDisabled", hurts
+  -- nobody and is gone when that ends.
   local FF_SPIKES = {[877] = {nil, "gfx/monsters/repentance/grudge", 2.0},
                      [893] = {nil, "gfx/monsters/repentance/ball_and_chain", 2.0},
                      [915] = {1, "gfx/bosses/repentance/singe_ball", 1.0}}
@@ -2842,6 +4219,71 @@
     sp:LoadGraphics()
     n.CollisionDamage = on and 0 or r[3]
   end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_INIT, -10000, function(_, e)
+    if state ~= "ready" then return end
+    for i = 0, Game():GetNumPlayers() - 1 do
+      if Isaac.GetPlayer(i):GetTrinketMultiplier(151) > 1 then
+        local sp = e:GetSprite()
+        sp:Load("gfx/grid/repplus/grid_spikes.anm2", true)
+        if sp:IsLoaded() then sp:Play("SummonWombDisabled", true)
+        else sp:Load("gfx/grid/grid_spikes.anm2", true); sp:Play("SummonWomb", true) end
+        return
+      end
+    end
+  end, 55)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_UPDATE, -10000, function(_, e)
+    if e:GetSprite():IsFinished("SummonWombDisabled") then e:Remove() end
+  end, 55)
+  -- 1.9.7.22 (24 Dec 2026): a golden pill (14) changes its effect with every use, and only the first one was identified with
+  -- PHD (75) / False PHD (654). REP+ passes "identified" to the reroll (0x7d2f52)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_PILL, 10000, function(_, _, p)
+    if state ~= "ready" or not p or not (p:HasCollectible(75) or p:HasCollectible(654)) then return end
+    Game():GetItemPool():IdentifyPill(14)
+  end)
+  -- 1.9.7.22 (24 Dec 2026), small ones:
+  -- Yellow creep (24), Lemon Mishap (32), Lemon Party (78), Free Lemonade (204) put out fireplaces 0..3 inside their
+  -- ellipse (Entity_Effect::Update 0x611883: x radius Size * scale (* 1.2 for 32 / 78), height 1 / 1.75 (1 / 2 for 32 / 78))
+  for _, v in ipairs({24, 32, 78, 204}) do
+    local big = v == 32 or v == 78
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_UPDATE, 10000, function(_, e)
+      if state ~= "ready" or e:IsDead() then return end
+      for _, f in ipairs(Isaac.FindByType(33)) do
+        if f.Variant <= 3 and f.HitPoints > 1 then
+          local d, size = f.Position - e.Position, e.Size * e.SpriteScale.X * (big and 1.2 or 1)
+          if d.X * d.X + (d.Y * (big and 2 or 1.75)) ^ 2 < size * size then
+            f:TakeDamage(1000, DamageFlag.DAMAGE_EXPLOSION, EntityRef(e), 30)
+          end
+        end
+      end
+    end, v)
+  end
+  -- the white fire (33.4) takes no damage (0x6e299e; with Pause it could be put out)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_ENTITY_TAKE_DMG, -10000, function(_, e)
+    if state == "ready" and e.Variant == 4 then return false end
+  end, EntityType.ENTITY_FIREPLACE)
+  -- Daddy Long Legs (101): his legs (I1 = 1) die with him
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NPC_DEATH, 0, function(_, e)
+    if state ~= "ready" or e.I1 == 1 then return end
+    for _, l in ipairs(Isaac.FindByType(101)) do
+      local n = l:ToNPC()
+      if n and n.I1 == 1 and l.SpawnerEntity and GetPtrHash(l.SpawnerEntity) == GetPtrHash(e) then l:Kill() end
+    end
+  end, 101)
+  -- wall spiders (240 .. 242) leave the player with Bursting Sack (377) alone (ai_wall_creeps 0x545577): an attack starts
+  -- only when StateFrame has run out
+  for t = 240, 242 do
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_NPC_UPDATE, 0, function(_, e)
+      if state ~= "ready" or e.State == 8 or e.StateFrame > 4 then return end
+      for i = 0, Game():GetNumPlayers() - 1 do
+        if Isaac.GetPlayer(i):HasCollectible(377) then e.StateFrame = 5 return end
+      end
+    end, t)
+  end
+  -- Ultra Greed (406): the slot machine loops 440, 436, 439 stop when he is removed (Entity_NPC::ClearReferences 0x6c4de3)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_ENTITY_REMOVE, 0, function()
+    if state ~= "ready" then return end
+    for _, id in ipairs({440, 436, 439}) do SFXManager():Stop(id) end
+  end, 406)
   -- Linger Bean cloud (EFFECT 105), REP+ Entity_Effect::Update case 105 (0x6010ac..0x6017c7): after PoofStart the
   -- cloud counts its PoofLoop frames (+0x450); t = n / 300 scales the sprite lerp(1.0, 2.1, t) (the damage radius
   -- is 50 * SpriteScale.X, as in 1.7.9b), the damage lerp(1.7, 0.58, t) x the player's damage, and at 300 frames
@@ -2863,6 +4305,8 @@
     c.n = c.n + 1
     local t = math.min(c.n / 300, 1)
     local k = 1.0 + (2.1 - 1.0) * t
+    c.big = e.SubType == 1  -- Gigante Bean (134): 1.9.7.22 0x60b4bd twice the size, radius 35 instead of 50 per scale
+    if c.big then k = k * 2 end
     e.SpriteScale = Vector(k, k)
     c.mult = 1.7 + (0.58 - 1.7) * t
     if c.n >= 300 then c.ending = true; s:Play("PoofEnd", true) end
@@ -2875,6 +4319,7 @@
     local c = clouds[GetPtrHash(l)]
     if not c then return end
     if c.ending then return false end
+    if c.big and e.Position:Distance(l.Position) > 35 * l.SpriteScale.X + e.Size then return false end
     cloud_hit = true
     e:TakeDamage(amount * c.mult, flags, src, cd)
     cloud_hit = false
@@ -2922,6 +4367,9 @@
       n.Visible = true
       n.EntityCollisionClass = w.cls
       n:ClearEntityFlags(EntityFlag.FLAG_FREEZE | EntityFlag.FLAG_NO_TARGET)
+      -- a wave's enemy comes out with SOUND_ENEMY_APPEAR_WAVE (872) in place of 286 (0x6ccdaa)
+      SFXManager():Stop(286)
+      rp_snd("REP+ Enemyappear Wave")
     end
   end
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_EFFECT_UPDATE, 10000, function(_, e)
@@ -3059,66 +4507,165 @@
   end)
   -- Devil deals paid with spikes (REP+ 10). Room::GetShopItemPrice 0x815b45: a devil-priced collectible with the
   -- new item tag `devilsacrifice` (bit 33; 126 157 186 225 569 672 692 695 704) gets price -10 instead of hearts
-  -- (not with A Pound of Flesh / coin prices). The pickup stands on a new spike grid (type 28, anim PaymentSpike);
+  -- (not with A Pound of Flesh / coin prices). A new spike grid (type 28, anim PaymentSpike) stands one tile below it;
   -- player spike damage there (0x70b24c) opens the nearest -10 item: on the first hit with 50% (RandomInt(2) == 0)
   -- or Judas' Tongue x3, always on the next. Opening (Entity_Pickup::SetPrice 0x6e2f12) sets price 0 (free),
   -- plays sound 80 and spawns a poof (1000.15). Switch has no grid 28 and no price -10: the item gets price 0
-  -- with AutoUpdatePrice off, ordinary spikes (grid 8) under it, and its pickup is refused until it is opened.
+  -- with AutoUpdatePrice off, ordinary spikes (grid 8) one tile below, and its pickup is refused until it is opened.
+  do
   local SACRIFICE = {[126] = true, [157] = true, [186] = true, [225] = true, [569] = true, [672] = true,
     [692] = true, [695] = true, [704] = true}
   local HEART_PRICE = {[-1] = true, [-2] = true, [-3] = true, [-4] = true, [-7] = true, [-8] = true, [-9] = true}
-  local sac = {}  -- "room:grid" -> {hits, open}; this floor only
+  local sac = {}  -- "room:grid" of the item -> {open, pay = its spikes}; this floor only
+  -- REP+ draws the payment spike from its grid_spikes.anm2 ("SummonPayment" when the price is set, then
+  -- "PaymentSpike"; "UnsummonPayment" when it opens, 0x71e7e7); the Switch grid 8 gets that sprite
+  local SPIKE_ANM2 = "gfx/grid/repplus/grid_spikes.anm2"
   local function sac_key(pk)
     return Game():GetLevel():GetCurrentRoomIndex() .. ":" .. Game():GetRoom():GetGridIndex(pk.Position)
   end
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_LEVEL, -10000, function() sac = {} end)
+  local function ours(sp)
+    local f = sp:GetFilename()
+    return f and f:lower():find("repplus/grid_spikes", 1, true) ~= nil
+  end
+  local function spike_sprite(gr, anim)
+    local sp = gr and gr:GetSprite()
+    if not sp then return end
+    if not ours(sp) then sp:Load(SPIKE_ANM2, true) end
+    if anim and sp:GetAnimation() ~= anim then sp:Play(anim, true) end
+  end
+  -- price 0 through Entity_Pickup::SetPrice, so the price tag under the pedestal is redrawn too (writing the field
+  -- left the old heart price tag on the console, checked 2026-12-21)
+  local function make_free(pk, price)  -- price: that one instead of free
+    pk.AutoUpdatePrice = price ~= nil
+    local fn = C.sym("_ZN15IsaacRepentance13Entity_Pickup8SetPriceEi")
+    if fn then C.call(fn, "vpi", C.ptr(pk), price or 0) else pk.Price = price or 0 end
+  end
+  -- the price the engine gives again (AutoUpdatePrice only re-prices a pickup whose price is not 0)
+  local function reprice(pk)
+    pk.AutoUpdatePrice = true
+    if pk.Price == 0 then make_free(pk, -1) end  -- with its tag and without the pedestal (HW 2026-12-22: neither)
+  end
+  -- The spikes stand one tile below the item (REP+ SetPrice 0x6e910d: grid index of the item + room width; PC
+  -- footage: wiki "Repentance+ Tyrone Tweet Devil Room price.mp4"; they were under the item itself, Egor 2026-12-22).
+  -- Paid, or the item rerolled to one without this price: they retract (State 1, "UnsummonPayment", 0x6e92cc) and
+  -- their holes stay on the floor; a new spike price there raises them again (0x6e9141).
+  local spindown  -- the update a Spindown Dice (723) was used in
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_ITEM, -10000, function() spindown = Game():GetFrameCount() end, 723)
+  local pays = {}  -- "room:grid" of the spikes -> {idx, up, f = animation frame, hits}; this floor only
+  local function raise_spikes(pk)
+    local r = Game():GetRoom()
+    local idx = r:GetGridIndex(pk.Position) + r:GetGridWidth()
+    local key = Game():GetLevel():GetCurrentRoomIndex() .. ":" .. idx
+    local y = pays[key]
+    if not y then y = {idx = idx} pays[key] = y end
+    if not y.up then y.up, y.f, y.hits = true, 0, 0 end
+    return y
+  end
+  local function lower_spikes(y)
+    if y and y.up then y.up, y.f = false, 0 end
+  end
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, function()
+    if state ~= "ready" or not next(pays) then return end
+    local r = Game():GetRoom()
+    local prefix = Game():GetLevel():GetCurrentRoomIndex() .. ":"
+    for k, y in pairs(pays) do
+      if k:sub(1, #prefix) == prefix then
+        local gr = r:GetGridEntity(y.idx)
+        local t = gr and gr:GetType()
+        if y.up and t ~= 8 and t ~= 15 and t ~= 16 then  -- what stands there goes (not walls and doors)
+          if gr then r:RemoveGridEntity(y.idx, 0, false) end
+          r:SpawnGridEntity(y.idx, 8, 0, math.max(1, r:GetSpawnSeed()), 0)
+          gr = r:GetGridEntity(y.idx)
+          t = gr and gr:GetType()
+        end
+        if t == 8 then
+          -- the frames are stepped here: the grid sprite does not advance by itself on the console (Egor
+          -- 2026-12-22: "no spikes", the first SummonPayment frame stayed)
+          local anim = y.up and (y.f < 12 and "SummonPayment" or "PaymentSpike") or "UnsummonPayment"
+          spike_sprite(gr, anim)
+          gr:GetSprite():SetFrame(anim, anim == "PaymentSpike" and 0 or math.min(y.f, 11))
+          y.f = y.f + 1
+        end
+      end
+    end
+  end)
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_LEVEL, -10000, function() sac, pays = {}, {} end)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PICKUP_UPDATE, -10000, function(_, pk)
     if state ~= "ready" then return end
     local key = sac_key(pk)
     local s = sac[key]
     if s and s.open then
-      if pk.Price ~= 0 and SACRIFICE[pk.SubType] then pk.AutoUpdatePrice = false; pk.Price = 0 end
+      -- paid: price 0 stays, as in REP+ (AutoUpdatePrice skips price 0), also for what stands here later: the
+      -- emptied pedestal, the active item swapped out for it (HW 2026-12-22: the player's own D6 got a heart price),
+      -- a reroll
+      -- A reroll of the paid item gives another sacrifice item (Entity_Pickup::Morph 0x6ee5ba, pickup +0x584 == 1 set by the
+      -- payment 0x717860), one that is unlocked and not the same (0x6ee6e4); Spindown Dice is free of this (0x5d0d59)
+      if s.paid and not SACRIFICE[pk.SubType] and pk.SubType > 0 then
+        local was = s.paid
+        s.paid = nil
+        if not pk.Touched and spindown ~= Game():GetFrameCount() then
+          local cfg, ids = Isaac.GetItemConfig(), {}
+          for id in pairs(SACRIFICE) do
+            local it = id ~= was and cfg:GetCollectible(id)
+            if it and it:IsAvailable() then ids[#ids + 1] = id end
+          end
+          table.sort(ids)
+          if #ids > 0 then pk:Morph(5, 100, ids[pk:GetDropRNG():RandomInt(#ids) + 1], true, true, true) end
+        end
+      end
+      if SACRIFICE[pk.SubType] then
+        s.paid = pk.SubType
+        if pk.Price ~= 0 then make_free(pk) end
+      end
       return
     end
     if not SACRIFICE[pk.SubType] then
-      if s then  -- rerolled away: the engine prices it again
+      if s then  -- rerolled away (D6, Perthro...): the engine prices it again (it was free before: Egor 2026-12-21)
         sac[key] = nil
-        pk.AutoUpdatePrice = true
-        local r = Game():GetRoom()
-        local gr = r:GetGridEntity(s.idx)
-        if gr and gr:GetType() == 8 then r:RemoveGridEntity(s.idx, 0, false) end
+        lower_spikes(s.pay)
+        reprice(pk)
       end
       return
     end
     if not s then
       if not HEART_PRICE[pk.Price] then return end
-      s = {hits = 0, idx = Game():GetRoom():GetGridIndex(pk.Position)}
+      s = {}
       sac[key] = s
+      s.pay = raise_spikes(pk)
     end
-    s.pk = GetPtrHash(pk)
-    if pk.Price ~= 0 or pk.AutoUpdatePrice then pk.AutoUpdatePrice = false; pk.Price = 0 end
-    local r = Game():GetRoom()
-    if s.idx >= 0 and not r:GetGridEntity(s.idx) then r:SpawnGridEntity(s.idx, 8, 0, pk.InitSeed, 0) end
+    if pk.Price ~= 0 or pk.AutoUpdatePrice then make_free(pk) end
+    -- REP+ price -10 is a price: SetPrice plays "ShopIdle" without the pedestal overlay (0x6e8e9e); ours is 0
+    -- inside, which has one (HW 2026-12-22). Opened: "Idle" with the pedestal (0x6e8f6a)
+    local psp = pk:GetSprite()
+    if psp:GetAnimation() == "Idle" then psp:Play("ShopIdle", true) psp:RemoveOverlay() end
   end, 100)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_PICKUP_COLLISION, -10000, function(_, pk)
     if state ~= "ready" then return end
     local s = sac[sac_key(pk)]
     if s and not s.open then return true end
   end, 100)
-  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_ENTITY_TAKE_DMG, -10000, function(_, e, _, flags)
-    if state ~= "ready" or flags & DamageFlag.DAMAGE_SPIKES == 0 then return end
+  local paying = false
+  Isaac.AddPriorityCallback(mod, ModCallbacks.MC_ENTITY_TAKE_DMG, -10000, function(_, e, amt, flags, src, cd)
+    if paying or state ~= "ready" or flags & DamageFlag.DAMAGE_SPIKES == 0 then return end
     local p = e:ToPlayer()
     if not p then return end
     local r = Game():GetRoom()
     local gi = r:GetGridIndex(p.Position)
     local prefix = Game():GetLevel():GetCurrentRoomIndex() .. ":"
-    local hit
-    for k, s in pairs(sac) do
-      if not s.open and s.idx == gi and k:sub(1, #prefix) == prefix then hit = s end
+    local hit = pays[prefix .. gi]
+    if not hit then  -- the player's edge can touch them from the next tile
+      local under = r:GetGridEntity(gi)
+      if under and under:GetType() == 8 then return end  -- other spikes
+      local hd = 45 * 45
+      for k, y in pairs(pays) do
+        local d = k:sub(1, #prefix) == prefix and r:GetGridPosition(y.idx):DistanceSquared(p.Position)
+        if d and d < hd then hit, hd = y, d end
+      end
     end
     if not hit then return end
-    -- the nearest locked item to this spike
-    local gp, best, bd = r:GetGridPosition(gi), nil, math.huge
+    if not hit.up then return false end  -- retracted
+    -- the nearest locked item to these spikes
+    local gp, best, bd = r:GetGridPosition(hit.idx), nil, math.huge
     for _, ent in ipairs(Isaac.FindByType(5, 100)) do
       local pk = ent:ToPickup()
       local s = pk and sac[sac_key(pk)]
@@ -3127,20 +4674,73 @@
         if d < bd then best, bd = pk, d end
       end
     end
-    if not best then return end
-    hit.hits = hit.hits + 1
-    local tongue = 0
-    for i = 0, Game():GetNumPlayers() - 1 do tongue = tongue + Isaac.GetPlayer(i):GetTrinketMultiplier(56) end
-    if hit.hits > 1 or best:GetDropRNG():RandomInt(2) == 0 or tongue >= 3 then
-      local s = sac[sac_key(best)]
-      s.open = true
-      best.AutoUpdatePrice = false
-      best.Price = 0
-      SFXManager():Play(80)
-      Isaac.Spawn(1000, 15, 0, best.Position, Vector.Zero, nil)
-      if s.idx >= 0 then r:RemoveGridEntity(s.idx, 0, false) end
+    if best then
+      hit.hits = hit.hits + 1
+      local tongue = 0
+      for i = 0, Game():GetNumPlayers() - 1 do tongue = tongue + Isaac.GetPlayer(i):GetTrinketMultiplier(56) end
+      if hit.hits > 1 or best:GetDropRNG():RandomInt(2) == 0 or tongue >= 3 then
+        sac[sac_key(best)].open = true
+        make_free(best)
+        SFXManager():Play(80)
+        Isaac.Spawn(1000, 15, 0, best.Position, Vector.Zero, nil)
+        lower_spikes(hit)
+      end
+    end
+    -- REP+ payment spikes hurt with DAMAGE_NO_PENALTIES (GridEntity_Spikes::Update 0x71ece8: 0x10000080 for
+    -- type 28): no devil / angel chance or "no hit" penalties for paying
+    if flags & DamageFlag.DAMAGE_NO_PENALTIES == 0 then
+      paying = true
+      e:TakeDamage(amt, flags | DamageFlag.DAMAGE_NO_PENALTIES, src, cd)
+      paying = false
+      return false
     end
   end, 1)
+  end
+  -- Satan (84), REP+ 1.9.7.19 fix: in phase 2 (I1 == 2) the switch to the stomping legs happens when the damage of
+  -- the frame takes his HP below 0 (Switch ai_satan 0x164a3c: HP - pending < 0, the same in 1.7.9b); a hit of
+  -- exactly his remaining HP (600 in one hit) left it at 0 and he died without the last phase. REP+ 1.9.7.20 starts
+  -- the phase whenever he would die. Here a hit of exactly his HP is re-issued 0.01 bigger.
+  do
+    local satan_again = false
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_ENTITY_TAKE_DMG, -10000, function(_, e, amt, flags, src, cd)
+      if state ~= "ready" or satan_again then return end
+      local n = e:ToNPC()
+      if not n or n.I1 ~= 2 or math.abs(e.HitPoints - amt) > 0.001 then return end
+      satan_again = true
+      e:TakeDamage(amt + 0.01, flags, src, cd)
+      satan_again = false
+      return false
+    end, 84)
+  end
+  -- Void (477) with Car Battery uses the swallowed items a second time: REP+ 1.9.7.20 (0x5c49fe, not in 1.9.7.16) leaves Moving
+  -- Box (523) and Mr. ME! (527) out of that second pass (the box would unpack at once, Mr. ME! would ask for a second target)
+  do
+    local second
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_USE_ITEM, 10000, function(_, _, _, _, flags)
+      second = state == "ready" and (flags or 0) & UseFlag.USE_CARBATTERY ~= 0 and Game():GetFrameCount() or nil
+    end, 477)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_ITEM, -10000, function() second = nil end, 477)
+    local function skip(_, _, _, _, flags)
+      if second == Game():GetFrameCount() and (flags or 0) & UseFlag.USE_VOID ~= 0 then return true end
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_USE_ITEM, -10000, skip, 523)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_USE_ITEM, -10000, skip, 527)
+  end
+  -- Found Soul (trinket 180, player variant 1 with baby skin 59) touching a white fire (33.4): REP+ 1.9.7.19 fixed
+  -- that this left the player as The Lost for the rest of the run. Here the soul's collision with a white fire is
+  -- ignored on both sides (player and fire collision callbacks).
+  do
+    local function is_soul(e)
+      local p = e and e:ToPlayer()
+      return p and p.Variant == 1 and p:GetBabySkin() == 59
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_PLAYER_COLLISION, -10000, function(_, p, col)
+      if state == "ready" and col and col.Type == 33 and col.Variant == 4 and is_soul(p) then return true end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_NPC_COLLISION, -10000, function(_, n, col)
+      if state == "ready" and n.Variant == 4 and is_soul(col) then return true end
+    end, 33)
+  end
   -- Cursed Penny (172), REP+ (rewritten): the coin pickup (Entity_Pickup::handle_collision 0x6eb08d) keeps the
   -- coin subtype (Player+0x13b8, not with Black Candle) instead of the 1.7.9b teleport flag, and the player update
   -- (0x784a3e) teleports by subtype. Chance bonus b: golden trinket x2 +25, x3 +50; rolls are the trinket RNG.
@@ -3353,6 +4953,755 @@
     local sp = e.SpawnerEntity
     if sp and sp.Type == 1 and e.Timeout <= e.LifeSpan - 15 then e:SetTimeout(e.Timeout + 1) end
   end, 32)
+  -- Revive Machine (slot 6.19), new in REP+ with its online co-op, for local co-op as well. The REP+ room files put
+  -- it into the start rooms and the Greed shops. REP+ exe 1.9.7.20:
+  --   * it removes itself unless there is more than one main player (0x9d7980: no co-op babies, no secondary twins);
+  --   * a living player touching it pays a coin; the longer the touch, the faster (coin animation 1 / 2 / 3 after
+  --     60 / 120 touched frames, then a pause of 15 - touch // 10 frames);
+  --   * price paid (10 coins, +2 for every revival up to 20, both kept in Game+0x26584 for the run): the only ghost is
+  --     revived, of several one is chosen on the "REVIVE PLAYER" screen (0x8fb0e0, the game stands still);
+  --     without ghosts it is a "no prize" and the price stays 10 + 2n;
+  --   * an explosion breaks it: on the first visit to the room 1/3 nothing, 1/3 a soul heart, 29% an eternal heart,
+  --     5% 1up!.
+  -- Who is revived and with how much health: rp_hk_revive_ghost in repplus_hooks.inc.
+  function mod.coop()  -- a function: the locals of this one are used up
+    local RSTATE = setmetatable({Name = NAME .. "-revive"}, Mod_mt)
+    local revive_all = C.sym("_ZN15IsaacRepentance13PlayerManager17ReviveCoopPlayersEv")
+    local GHOST, PLAYERS = 0x284c, 0x25c40  -- Entity_Player: co-op ghost flag; Game: the PlayerManager
+    local COIN = {{"CoinInsert", 6}, {"CoinInsert2", 4}, {"CoinInsert3", 2}}  -- animation, frame of its event
+    local price, count = 10, 0
+    local menu  -- {pick = player index, ctrl = the payer's controller, bg, sel, font}
+    local function next_price() return 10 + math.min(2 * count, 10) end
+    local function save()
+      RSTATE:SaveData(string.format("%d,%d,%d", Game():GetSeeds():GetStartSeed(), price, count))
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_GAME_STARTED, -10000, function(_, continued)
+      price, count, menu = 10, 0, nil
+      if not continued or not RSTATE:HasData() then return end
+      local seed, a, b = RSTATE:LoadData():match("^(%d+),(%d+),(%d+)$")
+      if tonumber(seed) == Game():GetSeeds():GetStartSeed() then price, count = tonumber(a), tonumber(b) end
+    end)
+    local function main_players()
+      local n = 0
+      for i = 0, Game():GetNumPlayers() - 1 do
+        local p = Isaac.GetPlayer(i)
+        if p.Variant == 0 and not p.Parent and GetPtrHash(p:GetMainTwin()) == GetPtrHash(p) then n = n + 1 end
+      end
+      return n
+    end
+    -- the indices of the ghosts to revive (a twin follows its main player)
+    local function ghosts()
+      local t = {}
+      for i = 0, Game():GetNumPlayers() - 1 do
+        local p = Isaac.GetPlayer(i)
+        if p:IsCoopGhost() and GetPtrHash(p:GetMainTwin()) == GetPtrHash(p) then t[#t + 1] = i end
+      end
+      return t
+    end
+    -- revives player `idx` and its twin with the game's own function: the other ghosts' flags are off meanwhile
+    local function revive(idx)
+      local g = C.gameptr()
+      if not g or not revive_all then return end
+      local main, others = GetPtrHash(Isaac.GetPlayer(idx)), {}
+      for i = 0, Game():GetNumPlayers() - 1 do
+        local p = Isaac.GetPlayer(i)
+        local ep = C.ptr(p)
+        if ep and p:IsCoopGhost() and GetPtrHash(p:GetMainTwin()) ~= main then
+          others[#others + 1] = ep
+          poke(ep, GHOST, "u8", 0)
+        end
+      end
+      C.call(revive_all, "_p", offset(g, PLAYERS))
+      for _, ep in ipairs(others) do poke(ep, GHOST, "u8", 1) end
+      SFXManager():Play(54)
+    end
+    mod.revive = revive
+    local function digits(spr)
+      spr:SetFrame("Prize", 0)
+      spr:SetLayerFrame(1, price // 10 % 10)
+      spr:SetLayerFrame(2, price % 10)
+    end
+    local function paid(d)
+      price = price - 1
+      if price <= 0 then
+        local t = ghosts()
+        if #t == 0 then
+          SFXManager():Play(267)
+        else
+          count = count + 1
+          if #t == 1 then
+            revive(t[1])
+            if mod.sin and d.payer then mod.sin(12, d.payer) end
+          else
+            local m = {pick = t[1], payer = d.payer, ctrl = d.payer and d.payer:Exists() and d.payer.ControllerIndex or 0}
+            m.bg, m.sel, m.font = Sprite(), Sprite(), Font()
+            m.bg:Load("gfx/ui/Menu_RevivePlayer.anm2", true)
+            m.bg:Play("Background", true)
+            m.sel:Load("gfx/ui/RevivePlayer_Selector.anm2", true)
+            m.sel:Play("UpperSelector", true)
+            m.font:Load("font/teammeatfont12.fnt")
+            menu = m
+          end
+        end
+        price = next_price()
+      end
+      save()
+      d.st, d.wait = 1, math.max(0, 15 - d.touch // 10)
+    end
+    local function explode(e, d)
+      d.st = 3
+      local ep = C.ptr(e)
+      if ep then poke(ep, 0x400, "i32", 3) end
+      Isaac.Spawn(1000, 1, 0, e.Position, Vector.Zero, e)
+      e:GetSprite():Play("Death", true)
+      if not Game():GetRoom():IsFirstVisit() then return end
+      local rng = e:GetDropRNG()
+      local r = rng:RandomInt(100)
+      local vel = RandomVector() * 3
+      if r < 33 then return
+      elseif r < 66 then Isaac.Spawn(5, 10, 3, e.Position, vel, e)
+      elseif r < 95 then Isaac.Spawn(5, 10, 4, e.Position, vel, e)
+      else Isaac.Spawn(5, 100, 11, Game():GetRoom():FindFreePickupSpawnPosition(e.Position, 0, true), Vector.Zero, e) end
+    end
+    local away  -- where this room's machine stood: online everybody is there from the start, here the others join later
+    local function machine(e)
+      local d, spr = e:GetData(), e:GetSprite()
+      if not d.repplus_revive then
+        if main_players() < 2 then away = e.Position; e:Remove(); return end
+        e.Visible = true  -- hidden at first if the second player was not there yet (rp_slot_init)
+        local ep = C.ptr(e)
+        d.repplus_revive = {st = ep and peek(ep, 0x400, "i32") == 3 and 3 or 1, wait = 0, touch = 0, last = -9, t = 0}
+        if d.repplus_revive.st == 3 then spr:Play("Broken", true) end
+      end
+      d = d.repplus_revive
+      local now = Game():GetFrameCount()
+      if d.st == 3 then
+        if spr:IsFinished("Death") then spr:Play("Broken", true) end
+        return
+      end
+      if now - d.last > 1 then d.touch = 0 end
+      if d.st == 2 then
+        d.t = d.t + 1
+        if spr:IsEventTriggered("CoinInsert") or d.t > COIN[d.anim][2] + 1 then paid(d) end
+      elseif d.wait > 0 then
+        d.wait = d.wait - 1
+      end
+      if d.st == 1 then digits(spr) end
+    end
+    local function machines()
+      if state ~= "ready" then return end
+      for _, e in ipairs(Isaac.FindByType(6, 19, -1, false, false)) do machine(e) end
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function() away = nil; machines() end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, function()
+      if away and state == "ready" and main_players() > 1 then
+        Isaac.Spawn(6, 19, 0, away, Vector.Zero, nil)
+        away = nil
+      end
+      machines()
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_PLAYER_COLLISION, -10000, function(_, p, col)
+      if state ~= "ready" or col.Type ~= 6 or col.Variant ~= 19 or p:IsCoopGhost() or p.Variant ~= 0 then return end
+      local d = col:GetData().repplus_revive
+      if not d or d.st == 3 then return end
+      local now = Game():GetFrameCount()
+      if d.last ~= now then d.last, d.touch = now, d.touch + 1 end
+      if d.st ~= 1 or d.wait > 0 or p:GetNumCoins() < 1 then return end
+      p:AddCoins(-1)
+      d.anim = d.touch > 120 and 3 or d.touch > 60 and 2 or 1
+      d.st, d.t, d.payer = 2, 0, p
+      col:GetSprite():Play(COIN[d.anim][1], true)
+      SFXManager():Play(471)
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_ENTITY_TAKE_DMG, -10000, function(_, e, _, flags)
+      if state ~= "ready" or e.Variant ~= 19 then return end
+      local d = e:GetData().repplus_revive
+      if d and d.st ~= 3 and flags & DamageFlag.DAMAGE_EXPLOSION ~= 0 then explode(e, d) end
+      return false
+    end, 6)
+    -- Ghosts pick things up (what: rp_hk_can_pickup in repplus_hooks.inc). REP+ keeps the ghost's entity collisions on and
+    -- lets everything else ignore it (0x793ad5); 1.7.9b turns them off, so the pickups alone are collided with here.
+    do
+      local collide = C.sym("_ZN15IsaacRepentance6Entity17handle_collisionsEPS0_S1_")
+      local TAKES = {[20] = true, [30] = true, [40] = true, [60] = true, [69] = true, [340] = true, [360] = true}
+      for v = 50, 58 do TAKES[v] = true end
+      Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PLAYER_UPDATE, -10000, function(_, p)
+        if state ~= "ready" or not collide or not p:IsCoopGhost() then return end
+        for _, e in ipairs(Isaac.FindInRadius(p.Position, 60, EntityPartition.PICKUP)) do
+          if (TAKES[e.Variant] or (e.Variant == 10 and e.SubType == 4)) and not e:IsDead()
+            and e.EntityCollisionClass ~= 0 and p.Position:Distance(e.Position) < p.Size + e.Size then
+            local a, b, was = C.ptr(e), C.ptr(p), p.EntityCollisionClass
+            if a and b then
+              p.EntityCollisionClass = 4
+              C.call(collide, "ipp", b, a)  -- the player first: the lower type, as the engine sorts them
+              if p:IsCoopGhost() then p.EntityCollisionClass = was end  -- an eternal heart revives it
+            end
+          end
+        end
+      end)
+    end
+    -- Mom's Bed (5.380.10, Home): sleeping in it brings every ghost back (REP+ 0x6f2b5e)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PICKUP_UPDATE, -10000, function(_, pk)
+      if state ~= "ready" or pk.SubType ~= 10 then return end
+      local d = pk:GetData()
+      if pk.Touched and d.repplus_touched == false then
+        local g = C.gameptr()
+        if g and revive_all and #ghosts() > 0 then C.call(revive_all, "_p", offset(g, PLAYERS)) end
+      end
+      d.repplus_touched = pk.Touched
+    end, 380)
+    -- The extra items of co-op (a boss item comes again until every living player had one). The game counts them in
+    -- Pickup+0x5b8 (-1: none for this pedestal) and re-rolls the pedestal once it is empty. REP+ (0x6f3bf4, 0x5ca084):
+    --   * an active item swapped for another one no longer ends it: the next item gets a pedestal of its own;
+    --   * neither do Void, Abyss, Black Rune and Tainted Cain's bag, which take the pedestal away;
+    --   * the silver treasure rooms of Greed Mode give extra items as well (0x7fc224).
+    do
+      local EXTRA, GREED_GOLD = 0x5b8, 0x215c4  -- Game: grid index of the floor's gold treasure room
+      local seen = {}   -- GetPtrHash -> {e, sub, idx, pos, touch = {player, frame}}
+      local eaten = -9  -- frame of the last Void / Abyss / Black Rune
+      local function living()
+        local n = 0
+        for i = 0, Game():GetNumPlayers() - 1 do
+          local p = Isaac.GetPlayer(i)
+          if p.Variant == 0 and not p.Parent and GetPtrHash(p:GetMainTwin()) == GetPtrHash(p) and not p:IsCoopGhost() then n = n + 1 end
+        end
+        return n
+      end
+      local function again(pos, idx, rng)
+        if idx + 1 >= living() then return end
+        local id = Game():GetItemPool():GetCollectible(ItemPoolType.POOL_BOSS, true, rng:Next())
+        local pk = Isaac.Spawn(5, 100, id, Game():GetRoom():FindFreePickupSpawnPosition(pos, 40, true), Vector.Zero, nil)
+        local ep = C.ptr(pk)
+        if ep then poke(ep, EXTRA, "i32", idx + 1) end
+      end
+      Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function()
+        seen, eaten = {}, -9
+        if state ~= "ready" or main_players() < 2 or not Game():IsGreedMode() then return end
+        local room, g = Game():GetRoom(), C.gameptr()
+        if not g or room:GetType() ~= RoomType.ROOM_TREASURE or not room:IsFirstVisit() then return end
+        if Game():GetLevel():GetCurrentRoomDesc().GridIndex == peek(g, GREED_GOLD, "i32") then return end
+        for _, e in ipairs(Isaac.FindByType(5, 100, -1, false, false)) do
+          local ep = C.ptr(e)
+          if ep then poke(ep, EXTRA, "i32", 0) end
+        end
+      end)
+      Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_PICKUP_COLLISION, -10000, function(_, pk, other)
+        local p = state == "ready" and other and other:ToPlayer()
+        local s = p and seen[GetPtrHash(pk)]
+        if s and not p:IsCoopGhost() then s.player, s.frame = p, Game():GetFrameCount() end
+      end, 100)
+      local function ate() eaten = Game():GetFrameCount() end
+      Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_USE_ITEM, -10000, ate, CollectibleType.COLLECTIBLE_VOID)
+      Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_USE_ITEM, -10000, ate, CollectibleType.COLLECTIBLE_ABYSS)
+      Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_CARD, -10000, ate, 41)
+      local function holds(p, id)
+        for slot = 0, 3 do if p:GetActiveItem(slot) == id then return true end end
+      end
+      Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, function()
+        if state ~= "ready" or (next(seen) == nil and Game():GetNumPlayers() < 2) then return end
+        local now, here = Game():GetFrameCount(), {}
+        for _, e in ipairs(Isaac.FindByType(5, 100, -1, false, false)) do
+          local ep, h = C.ptr(e), GetPtrHash(e)
+          local idx = ep and peek(ep, EXTRA, "i32") or -1
+          local s = seen[h]
+          if idx >= 0 then
+            here[h] = true
+            if not s then s = {sub = e.SubType}; seen[h] = s end
+            if e.SubType ~= s.sub and e.SubType ~= 0 and s.sub ~= 0 and idx == s.idx and s.player and now - s.frame <= 2
+              and holds(s.player, s.sub) and s.player:GetPlayerType() ~= PlayerType.PLAYER_ISAAC_B then
+              poke(ep, EXTRA, "i32", -1)
+              again(e.Position, idx, e:GetDropRNG())
+              seen[h] = nil
+            else
+              s.e, s.sub, s.idx, s.pos = e, e.SubType, idx, e.Position
+            end
+          end
+        end
+        for h, s in pairs(seen) do
+          if not here[h] then
+            seen[h] = nil
+            local cain = s.player and now - s.frame <= 2 and s.player:GetPlayerType() == PlayerType.PLAYER_CAIN_B
+            if s.sub ~= 0 and (now - eaten <= 2 or cain) then
+              local rng = RNG()
+              rng:SetSeed(math.max(1, Random()), 35)
+              again(s.pos, s.idx, rng)
+            end
+          end
+        end
+      end)
+    end
+    -- The white fireplace (33.4) turns every player into The Lost, not only the one who touched it
+    do
+      local touched = {}  -- GetPtrHash(player) -> frame
+      Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_PLAYER_COLLISION, 10000, function(_, p, col)
+        if state == "ready" and col.Type == 33 and col.Variant == 4 and p.Variant == 0 and not p:IsCoopGhost() then
+          touched[GetPtrHash(p)] = Game():GetFrameCount()
+        end
+      end)
+      Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, function()
+        if next(touched) == nil then return end
+        local now, lost = Game():GetFrameCount(), false
+        for i = 0, Game():GetNumPlayers() - 1 do
+          local p = Isaac.GetPlayer(i)
+          if touched[GetPtrHash(p)] and p:GetEffects():HasNullEffect(NullItemID.ID_LOST_CURSE) then lost = true end
+        end
+        for h, f in pairs(touched) do if lost or now - f > 2 then touched[h] = nil end end
+        if not lost then return end
+        for i = 0, Game():GetNumPlayers() - 1 do
+          local p = Isaac.GetPlayer(i)
+          if p.Variant == 0 and not p:IsCoopGhost() and not p:GetEffects():HasNullEffect(NullItemID.ID_LOST_CURSE) then
+            p:GetEffects():AddNullEffect(NullItemID.ID_LOST_CURSE, true, 1)
+          end
+        end
+      end)
+    end
+    -- The screen that asks whom to revive. Left / right: the next ghost, up / down: two players on.
+    local MOVES = {{ButtonAction.ACTION_MENUUP, -2}, {ButtonAction.ACTION_MENUDOWN, 2},
+                   {ButtonAction.ACTION_MENULEFT, -1}, {ButtonAction.ACTION_MENURIGHT, 1}}
+    local function menu_input(n)
+      local m = menu
+      if Input.IsActionTriggered(ButtonAction.ACTION_MENUCONFIRM, m.ctrl)
+        or Input.IsActionTriggered(ButtonAction.ACTION_MENUBACK, m.ctrl) then
+        menu = nil
+        revive(m.pick)
+        if mod.sin and m.payer and m.payer:Exists() then mod.sin(12, m.payer) end
+        return
+      end
+      for _, mv in ipairs(MOVES) do
+        if Input.IsActionTriggered(mv[1], m.ctrl) then
+          local step, i, was = mv[2] < 0 and -1 or 1, (m.pick + mv[2]) % n, m.pick
+          for _ = 1, n do
+            local p = Isaac.GetPlayer(i)
+            if p:IsCoopGhost() and GetPtrHash(p:GetMainTwin()) == GetPtrHash(p) then break end
+            i = (i + step) % n
+          end
+          m.pick = i
+          if i ~= was then SFXManager():Play(282) end
+          return
+        end
+      end
+    end
+    -- where the HUD shows player `idx` (REP+ 0x9bda80): the corners, in the order of the main players
+    local function hud_pos(idx)
+      local n = -1
+      for i = 0, idx do
+        local p = Isaac.GetPlayer(i)
+        if p.Variant == 0 and not p.Parent and GetPtrHash(p:GetMainTwin()) == GetPtrHash(p) then n = n + 1 end
+      end
+      local o, w, h = Options.HUDOffset or 1, Isaac.GetScreenWidth(), Isaac.GetScreenHeight()
+      local x = n % 2 == 0 and 48 + 20 * o or w - 111 - 24 * o + (n == 3 and 8 * o or 0)
+      local y = n < 2 and 12 + 12 * o or h - 27 - 6 * o
+      return Vector(x, y), n < 2
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_RENDER, 10000, function()
+      local m = menu
+      if not m then return end
+      local n = Game():GetNumPlayers()
+      if state ~= "ready" or #ghosts() == 0 or m.pick >= n then menu = nil; return end
+      if C.repplus_freeze then C.repplus_freeze() end
+      m.tick = (m.tick or 0) + 1
+      if m.tick % 2 == 0 then m.sel:Update() end
+      if m.tick > 4 then menu_input(n) end  -- not the press that was already down
+      if not Game():GetHUD():IsVisible() then return end
+      local c = Vector(Isaac.GetScreenWidth() / 2, Isaac.GetScreenHeight() / 2)
+      m.bg:Render(c, Vector.Zero, Vector.Zero)
+      m.font:DrawString("REVIVE PLAYER", c.X - m.font:GetStringWidth("REVIVE PLAYER") / 2, c.Y - 60, KColor(1, 1, 1, 1), 0, false)
+      local pos, upper = hud_pos(m.pick)
+      local anim = upper and "UpperSelector" or "LowerSelector"
+      if not m.sel:IsPlaying(anim) then m.sel:Play(anim, true) end
+      m.sel:Render(pos + Vector(0, upper and 65 or -35), Vector.Zero, Vector.Zero)
+    end)
+  end
+  mod.coop()
+  -- "SINS": the sheet with every player's titles at the end of a co-op run. In REP+ (CoopStats at Game+0x1bbe0, titles
+  -- 0x426c40, counting 0x426380, the sheet 0x8d43f0 / 0x8d4820) it belongs to online games: Game::End shows it for 150
+  -- frames and ends the game after that. Here for any co-op run; C.repplus_end keeps Game::End back meanwhile.
+  function mod.sins()
+    local SSTATE = setmetatable({Name = NAME .. "-sins"}, Mod_mt)
+    -- counted for each controller: [0] floors, 1 coins, 2 items, 3 damage taken, 4 deaths by a devil price or a blood
+    -- bank, 5 cards, 6 pills, 7 hearts, 8 emotes (there are none here), 9 teleports out of special rooms,
+    -- 10 transformations, 11 slots and beggars, 12 revivals, 13 coins spent, 14 poops and fires, 15 damage dealt,
+    -- 16 damage to others, 17 kills, 18 hearts taken from someone who needed them, 19 secret rooms, 20 bosses,
+    -- 21 bosses killed as a ghost
+    local LAST = 21
+    -- title, what is counted, true = the most / false = the least, the limit, floors needed, false = no tie
+    local TITLES = {
+      {"Eternal", 21, true, 1, 0}, {"Heartless", 7, false, 1, 2}, {"Envious", 4, true, 1, 0}, {"Dressed Up", 10, true, 2, 0},
+      {"Prideful", 2, false, 12, 2, false}, {"Savior", 12, true, 3, 0}, {"Wrathful", 15, true, 20, 0}, {"Big Boss", 20, true, 5, 0},
+      {"Explorer", 19, true, 5, 0}, {"Expressive", 8, true, 10, 0}, {"Gluttonous", 18, true, 3, 0}, {"Reckless", 16, true, 3, 0},
+      {"Escape Artist", 9, true, 2, 0}, {"Gambler", 11, true, 20, 0}, {"Greedy", 1, true, 3, 0}, {"Mystic", 5, true, 5, 0},
+      {"Pill Popper", 6, true, 5, 0}, {"Big Spender", 13, true, 31, 0}, {"Janitor", 14, true, 10, 0}, {"Lustful", 3, true, 1, 1},
+      {"Slothful", 17, false, 1000, 1}}
+    -- player type -> picture on DeedsCharacters.png (0x95f5c0); the second forms use their character's
+    local FACE = {[0] = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 8, 3, 11, 12, 13, 14, 14, 15, 16, 16}
+    for t = 21, 37 do FACE[t] = t - 4 end
+    FACE[38], FACE[39], FACE[40] = FACE[29], FACE[37], FACE[35]
+    local TEXT, CHAR = {{190, 62}, {288, 62}, {190, 147}, {288, 147}}, {{105, 63}, {325, 62}, {105, 158}, {325, 158}}
+    local GAMBLE = {[1] = true, [3] = true, [4] = true, [5] = true, [6] = true, [7] = true, [9] = true, [13] = true,
+      [15] = true, [16] = true, [17] = true, [18] = true}
+    local stats = {}           -- controller index -> counters
+    local room = {}            -- what is watched in this room
+    local hold, tp, bomb, hit  -- the last touch of a pickup, teleport, bomb gone, tear gone
+    local sheet
+    local last  -- the rows of the sheet, for the paper on the death screen
+    local function now() return Game():GetFrameCount() end
+    local function row(p)
+      local c = p.ControllerIndex
+      local r = stats[c]
+      if not r then
+        r = {}
+        for i = 0, LAST do r[i] = 0 end
+        r[0] = 1  -- the floor he came in on
+        stats[c] = r
+      end
+      return r
+    end
+    local function add(what, p, n)
+      if p and p.Variant == 0 then local r = row(p); r[what] = r[what] + (n or 1) end
+    end
+    mod.sin = add
+    local function each(f)  -- every main player
+      for i = 0, Game():GetNumPlayers() - 1 do
+        local p = Isaac.GetPlayer(i)
+        if p.Variant == 0 and not p.Parent and GetPtrHash(p:GetMainTwin()) == GetPtrHash(p) then f(p) end
+      end
+    end
+    local function count() local n = 0; each(function() n = n + 1 end); return n end
+    local function on() return state == "ready" and Game():GetNumPlayers() > 1 end
+    -- the player behind a source: his tears, familiars, bombs
+    local function owner(e)
+      for _ = 1, 4 do
+        if not e then return end
+        local p = e:ToPlayer()
+        if p then return p end
+        local f = e:ToFamiliar()
+        e = f and f.Player or e.SpawnerEntity
+      end
+    end
+    local function nearest(pos)
+      local best, d
+      each(function(p)
+        local x = p.Position:DistanceSquared(pos)
+        if not d or x < d then best, d = p, x end
+      end)
+      return best
+    end
+    local function save()
+      if count() < 2 then return end
+      local t = {tostring(Game():GetSeeds():GetStartSeed())}
+      for c, r in pairs(stats) do
+        local v = {}
+        for i = 0, LAST do v[i + 1] = string.format("%.0f", r[i]) end
+        t[#t + 1] = c .. ":" .. table.concat(v, ",")
+      end
+      SSTATE:SaveData(table.concat(t, ";"))
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_GAME_STARTED, -10000, function(_, continued)
+      sheet, last = nil, nil
+      if C.repplus_end then C.repplus_end(4) end
+      stats = {}
+      if not continued then return end
+      if not SSTATE:HasData() then return end
+      local seed, rest = SSTATE:LoadData():match("^(%d+);(.*)$")
+      if tonumber(seed) ~= Game():GetSeeds():GetStartSeed() then return end
+      for c, v in rest:gmatch("(%-?%d+):([%d,]+)") do
+        local r, i = {}, 0
+        for x in v:gmatch("%d+") do r[i] = tonumber(x); i = i + 1 end
+        if i == LAST + 1 then stats[tonumber(c)] = r end
+      end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_GAME_EXIT, -10000, function(_, keep) if keep and on() then save() end end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_LEVEL, -10000, function()
+      if now() <= 1 then stats = {} end  -- the first floor of a new run comes before MC_POST_GAME_STARTED
+      if not on() then return end
+      each(function(p) if stats[p.ControllerIndex] then add(0, p) else row(p) end end)
+      save()
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, -10000, function()
+      local was = room
+      room = {poops = {}, doors = {}, hits = {}, slots = {}}
+      if not on() then return end
+      local r, lv, t = Game():GetRoom(), Game():GetLevel(), now()
+      if tp and t - tp.frame <= 60 and was.type and (was.type == RoomType.ROOM_ERROR or was.type == RoomType.ROOM_CURSE
+        or (was.type == RoomType.ROOM_CHALLENGE or was.type == RoomType.ROOM_BOSSRUSH) and not was.clear) then add(9, tp.player) end
+      tp = nil
+      room.type, room.clear = r:GetType(), r:IsClear()
+      for i = 0, r:GetGridSize() - 1 do
+        local g = r:GetGridEntity(i)
+        if g and g:GetType() == GridEntityType.GRID_POOP and g.State ~= 1000 then room.poops[i] = true end
+      end
+      for i = 0, 7 do
+        local d = r:GetDoor(i)
+        if d and (d.TargetRoomType == RoomType.ROOM_SECRET or d.TargetRoomType == RoomType.ROOM_SUPERSECRET) and not d:IsOpen()
+          and lv:GetRoomByIdx(d.TargetRoomIndex, -1).VisitedCount == 0 then room.doors[i] = true end
+      end
+    end)
+    -- the picker: the last player who touched the pickup
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_PICKUP_COLLISION, 10000, function(_, pk, other)
+      local p = on() and other and other:ToPlayer()
+      if not p or p:IsCoopGhost() and pk.Variant == 100 then return end
+      local d = pk:GetData()
+      d.repplus_sin = {player = p, frame = now(), hearts = p:GetHearts() + p:GetSoulHearts()}
+      if pk.Price > 0 then hold = {player = p, frame = now(), price = pk.Price, coins = p:GetNumCoins()} end
+    end)
+    local function picked(pk)  -- once, when it goes
+      local s = pk:GetData().repplus_sin
+      if not s or s.done or not pk:GetSprite():IsPlaying("Collect") then return end
+      s.done = true
+      if now() - s.frame <= 3 then return s end
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PICKUP_UPDATE, -10000, function(_, pk)
+      local s = on() and picked(pk)
+      if not s then return end
+      add(1, s.player, pk:GetCoinValue())
+      local t = s.player:GetPlayerType()
+      if t == PlayerType.PLAYER_KEEPER or t == PlayerType.PLAYER_KEEPER_B then add(7, s.player) end
+    end, PickupVariant.PICKUP_COIN)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PICKUP_UPDATE, -10000, function(_, pk)
+      local s = on() and picked(pk)
+      if not s then return end
+      add(7, s.player)
+      -- another player could have used it and has much less health (REP+ 0x6f0b93)
+      local k, need = pk.SubType, false
+      each(function(p)
+        if GetPtrHash(p) == GetPtrHash(s.player:GetMainTwin()) or p:IsCoopGhost() then return end
+        local can = (k == 1 or k == 2 or k == 5 or k == 9) and p:CanPickRedHearts()
+          or (k == 3 or k == 8 or k == 10) and p:CanPickSoulHearts() or k == 6 and p:CanPickBlackHearts()
+        if can and p:GetHearts() + p:GetSoulHearts() + 3 < s.hearts then need = true end
+      end)
+      if need then add(18, s.player) end
+    end, PickupVariant.PICKUP_HEART)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_CARD, 10000, function(_, _, p) if on() then add(5, p) end end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_USE_PILL, 10000, function(_, _, p) if on() then add(6, p) end end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_ENTITY_TAKE_DMG, 10000, function(_, e, amount, flags, src)
+      if not on() then return end
+      local from, p = owner(src and src.Entity), e:ToPlayer()
+      if p then
+        if p.Variant ~= 0 then return end
+        add(3, p, amount)
+        if from and GetPtrHash(from:GetMainTwin()) ~= GetPtrHash(p:GetMainTwin()) then add(16, from, amount) end
+        p:GetData().repplus_flags = flags
+      elseif e.Type >= 10 and e.Type < 1000 and from then
+        add(15, from, amount)
+        if room.hits then room.hits[GetPtrHash(e)] = from end
+      end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_ENTITY_KILL, 10000, function(_, e)
+      if not on() or not room.hits or e.Type < 10 or e.Type >= 1000 then return end
+      local p = room.hits[GetPtrHash(e)]
+      if not p or not p:Exists() then return end
+      if e.Type == EntityType.ENTITY_FIREPLACE then add(14, p); return end
+      if not e:IsEnemy() then return end
+      add(17, p)
+      if e:IsBoss() then
+        add(20, p)
+        if p:IsCoopGhost() then add(21, p) end
+      end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_ENTITY_REMOVE, -10000, function(_, e)
+      if not on() or (e.Type ~= 2 and e.Type ~= 4) then return end
+      local p = owner(e)
+      if not p then return end
+      local x = {player = p, frame = now(), pos = e.Position}
+      if e.Type == 4 then bomb = x else hit = x end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_PRE_PLAYER_COLLISION, 10000, function(_, p, col)
+      if col.Type == 6 and GAMBLE[col.Variant] and on() and room.slots then
+        local s = room.slots[GetPtrHash(col)] or {}
+        s.player, s.frame = p, now()
+        room.slots[GetPtrHash(col)] = s
+      end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_PLAYER_UPDATE, 10000, function(_, p)
+      if p.Variant ~= 0 or not on() then return end
+      local d = p:GetData()
+      local w = d.repplus_sins
+      if not w then w = {dead = p:IsDead(), forms = {}, new = true}; d.repplus_sins = w end
+      local spr = p:GetSprite()
+      if spr:IsPlaying("TeleportUp") then tp = {player = p, frame = now()} end
+      local dead = p:IsDead()
+      if dead and not w.dead and (d.repplus_flags or 0) & DamageFlag.DAMAGE_DEVIL ~= 0 then add(4, p) end
+      w.dead = dead
+      if (w.new or p.FrameCount % 15 == 0) and not p:IsCoopGhost() then
+        for i = 0, PlayerForm.NUM_PLAYER_FORMS - 1 do
+          if not w.forms[i] and p:HasPlayerForm(i) then
+            w.forms[i] = true
+            if not w.new then add(10, p) end
+          end
+        end
+        w.new = nil
+      end
+    end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, function()
+      if not on() then return end
+      if C.repplus_end and not sheet then C.repplus_end(count() > 1 and 1 or 0) end
+      local t = now()
+      if hold then
+        local paid = hold.coins - hold.player:GetNumCoins()
+        if paid > 0 then add(13, hold.player, math.min(paid, hold.price)) end
+        if paid > 0 or t - hold.frame > 2 then hold = nil end
+      end
+      if not room.poops then return end
+      local r = Game():GetRoom()
+      for i in pairs(room.poops) do
+        local g = r:GetGridEntity(i)
+        if not g or g:GetType() ~= GridEntityType.GRID_POOP then room.poops[i] = nil
+        elseif g.State == 1000 then
+          room.poops[i] = nil
+          local x = hit and t - hit.frame <= 2 and hit.pos:Distance(g.Position) < 60 and hit
+            or bomb and t - bomb.frame <= 5 and bomb.pos:Distance(g.Position) < 160 and bomb
+          add(14, x and x.player or nearest(g.Position))
+        end
+      end
+      for i in pairs(room.doors) do
+        local d = r:GetDoor(i)
+        if d and d:IsOpen() then
+          room.doors[i] = nil
+          add(19, bomb and t - bomb.frame <= 10 and bomb.player or nearest(d.Position))
+        end
+      end
+      if next(room.slots) then
+        for _, e in ipairs(Isaac.FindByType(6, -1, -1, false, false)) do
+          local s, ep = room.slots[GetPtrHash(e)], C.ptr(e)
+          if s and ep then
+            local st = peek(ep, 0x400, "i32")
+            if st == 2 and s.st ~= 2 and t - s.frame <= 3 then add(11, s.player) end
+            s.st = st
+          end
+        end
+      end
+    end)
+    -- who gets which title -> controller index -> titles, at most three
+    local function titles(max)
+      local out, ids = {}, {}
+      each(function(p) row(p)[2] = p:GetCollectibleCount(); ids[#ids + 1] = p.ControllerIndex; out[p.ControllerIndex] = {} end)
+      for _, t in ipairs(TITLES) do
+        local name, what, most, limit, floors, tie = table.unpack(t)
+        local best, who = nil, {}
+        for _, c in ipairs(ids) do
+          local v = stats[c][what]
+          if stats[c][0] >= floors and (most and v >= limit or not most and v <= limit) then
+            if best == nil or (most and v > best or not most and v < best) then
+              best, who = v, {c}
+            elseif v == best then
+              if tie == false then who = {} else who[#who + 1] = c end
+            end
+          end
+        end
+        for _, c in ipairs(who) do if #out[c] < (max or 3) then out[c][#out[c] + 1] = name end end
+      end
+      return out
+    end
+    mod.sin_titles = titles
+    local function open()
+      local m = {t = 0, rows = {}, paper = Sprite(), face = Sprite(), font = Font()}
+      local got = titles()
+      each(function(p)
+        if #m.rows < 4 then m.rows[#m.rows + 1] = {name = "Player " .. #m.rows + 1, face = FACE[p:GetPlayerType()], titles = got[p.ControllerIndex]} end
+      end)
+      m.paper:Load("gfx/ui/DeedsMenu.anm2", true)
+      m.paper:SetFrame("Idle", 0)
+      m.face:Load("gfx/ui/DeedsMenu.anm2", true)
+      m.font:Load("font/teammeatfont12.fnt")
+      if not m.paper:IsLoaded() or #m.rows < 2 then return end  -- no REP+ art: the game just ends
+      last = m
+      return m
+    end
+    -- the same titles beside the death paper (REP+ gfx/ui/deedsdeathscreen.anm2, 0x9b87ff); main.c moved that paper left and
+    -- gives its centre. Not here: "me!" (everybody plays on this screen).
+    local spots = {{144, -90}, {228, -90}, {144, -10}, {228, -10}}  -- its nulls "PlayerN Text"
+    local paper
+    function _isaaclua_deeds(ev, x, y)
+      if not last or not REPENTANCE_PLUS then return false end
+      if not paper then
+        paper = Sprite()
+        paper:Load("gfx/ui/repplus/deedspaper.anm2", true)
+        paper:Play("Idle", true)
+      end
+      if not paper:IsLoaded() then return false end
+      if ev ~= "draw" then return true end
+      paper:Render(Vector(x, y), Vector.Zero, Vector.Zero)
+      local ink = KColor(0.2118, 0.1843, 0.1765, 1)
+      for i, r in ipairs(last.rows) do
+        local cx, cy = x + spots[i][1], y + spots[i][2]
+        last.font:DrawString(r.name, cx - last.font:GetStringWidth(r.name) / 2, cy, ink, 0, false)
+        for k, n in ipairs(r.titles) do last.font:DrawString(n, cx - last.font:GetStringWidth(n) / 2, cy + 3 + 15 * k, ink, 0, false) end
+      end
+      return true
+    end
+    local function close()
+      sheet = nil
+      C.repplus_end(3)  -- the game's own ending goes on
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_RENDER, 10000, function()
+      if not C.repplus_end or C.repplus_end(2) == 0 then sheet = nil; return end
+      if not sheet then
+        sheet = state == "ready" and open() or nil
+        if not sheet then close(); return end
+      end
+      local m = sheet
+      if C.repplus_freeze then C.repplus_freeze() end
+      m.t = m.t + 1  -- 60 a second, the game counts 150 at 30
+      if m.t > 300 then close(); return end
+      if m.t > 30 then
+        for i = 0, Game():GetNumPlayers() - 1 do
+          if Input.IsActionTriggered(ButtonAction.ACTION_MENUCONFIRM, Isaac.GetPlayer(i).ControllerIndex) then close(); return end
+        end
+      end
+      local at = Vector(Isaac.GetScreenWidth() / 2 - 242, Isaac.GetScreenHeight() / 2 - 139)
+      m.paper:Render(at, Vector.Zero, Vector.Zero)
+      local ink = KColor(0.2118, 0.1843, 0.1765, 1)
+      for i, r in ipairs(m.rows) do
+        local x, y = at.X + TEXT[i][1], at.Y + TEXT[i][2]
+        m.font:DrawString(r.name, x - m.font:GetStringWidth(r.name) / 2, y, ink, 0, false)
+        for k, n in ipairs(r.titles) do m.font:DrawString(n, x - m.font:GetStringWidth(n) / 2, y + 15 * k, ink, 0, false) end
+        if r.face then
+          m.face:SetFrame("PlayerCharacter", r.face)
+          m.face:Render(at + Vector(CHAR[i][1], CHAR[i][2]), Vector.Zero, Vector.Zero)
+        end
+      end
+    end)
+  end
+  mod.sins()
+  -- Shiny Rock on doors (REP+ GridEntity_Door::Update 0x7142b3, Render 0x714513): at multiplier 2 (golden, or with Mom's
+  -- Box) closed doors of secret rooms glint every 300 room frames, at 3 super secret ones too and every 150
+  function mod.shiny_doors()
+    local sprites, mask = {}, 0
+    function _isaaclua_door(slot, x, y)
+      local d = Game():GetRoom():GetDoor(slot)
+      if d and sprites[slot] then sprites[slot]:Render(Isaac.WorldToScreen(d.Position) + Vector(x, y), Vector.Zero, Vector.Zero) end
+    end
+    local function set(m)
+      if m ~= mask and C.repplus_doors then mask = m; C.repplus_doors(m) end
+    end
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_NEW_ROOM, 0, function() sprites = {}; set(0) end)
+    Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, 0, function()
+      if state ~= "ready" then return end
+      local n = 0
+      for i = 0, Game():GetNumPlayers() - 1 do n = n + Isaac.GetPlayer(i):GetTrinketMultiplier(62) end
+      local room, m = Game():GetRoom(), 0
+      local start = n > 1 and room:GetFrameCount() % (n > 2 and 150 or 300) == 0
+      if not start and mask == 0 then return end
+      for slot = 0, 7 do
+        local d = n > 1 and room:GetDoor(slot)
+        if d and d.State ~= 2 and (d:IsRoomType(RoomType.ROOM_SECRET) or n > 2 and d:IsRoomType(RoomType.ROOM_SUPERSECRET)) then
+          local s = sprites[slot]
+          if start then
+            if not s then
+              s = Sprite()
+              s:Load("gfx/door_sparkle.anm2", true)
+              sprites[slot] = s
+            end
+            s:Play("Sparkle", true)
+            rp_snd("REP+ Rock Shine")
+          elseif s then s:Update() end
+          if s and not s:IsFinished("Sparkle") then m = m | 1 << slot end
+        end
+      end
+      set(m)
+    end)
+  end
+  mod.shiny_doors()
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_UPDATE, -10000, start)
   Isaac.AddPriorityCallback(mod, ModCallbacks.MC_POST_RENDER, -10000, start)
 end)()
@@ -3541,12 +5890,41 @@ end
     return out
   end
 
-  -- one info line -> {text, color} pieces wrapped to width w (font units)
+  -- one info line -> {text, color, icons} pieces wrapped to width w (font units). <rooms=N> (Teleport 2.0) is the
+  -- room picture N of REP+'s text_icons.anm2 (0xa08630): kept as \1N\2, drawn over a gap of three spaces
+  local GAP = "   "
+  local function plain(s) return (s:gsub("\1%d+\2", GAP)) end
+  local function piece(line, col)
+    local ic
+    while true do
+      local a, _, n = line:find("\1(%d+)\2")
+      if not a then break end
+      ic = ic or {}
+      ic[#ic + 1] = {font:GetStringWidth(line:sub(1, a - 1)), tonumber(n)}
+      line = line:gsub("\1%d+\2", GAP, 1)
+    end
+    return {line, col, ic}
+  end
+  local room_spr
+  local function draw_icons(l, x, y, sc)
+    if not l[3] then return end
+    if room_spr == nil then
+      room_spr = Sprite()
+      room_spr:Load("gfx/ui/text_icons.anm2", true)
+      if not room_spr:IsLoaded() then room_spr = false end
+    end
+    if not room_spr then return end
+    room_spr.Scale = Vector(sc, sc)
+    for _, i in ipairs(l[3]) do
+      room_spr:SetFrame("rooms", i[2])
+      room_spr:Render(Vector(x + i[1] * sc, y + 2 * sc))
+    end
+  end
   local function wrap(lines, w)
     local out = {}
     for _, raw in ipairs(lines) do
       local col = INK
-      local text = raw:gsub("<rooms=%d+>>?", "")
+      local text = raw:gsub("<rooms=(%d+)>(>?)", "\1%1\2%2 ")
       text = text:gsub("<color=0x(%x%x)(%x%x)(%x%x)(%x%x)>", function(a, r, g, b)
         col = {tonumber(r, 16) / 255, tonumber(g, 16) / 255, tonumber(b, 16) / 255, 1}
         return ""
@@ -3556,12 +5934,12 @@ end
         local line = ""
         for word in text:gmatch("%S+") do
           local try = line == "" and word or line .. " " .. word
-          if line ~= "" and font:GetStringWidth(try) * FS > w then
-            out[#out + 1] = {line, col}
+          if line ~= "" and font:GetStringWidth(plain(try)) * FS > w then
+            out[#out + 1] = piece(line, col)
             line = word
           else line = try end
         end
-        if line ~= "" then out[#out + 1] = {line, col} end
+        if line ~= "" then out[#out + 1] = piece(line, col) end
       end
     end
     return out
@@ -3751,6 +6129,7 @@ end
       local p = at(x, y)
       font:DrawStringScaled(str, p.X, p.Y, fs, fs, KColor(col[1], col[2], col[3], col[4]), 0, false)
     end
+    local function icons_at(l, x, y) local p = at(x, y) draw_icons(l, p.X, p.Y, fs) end
     local lh = line_h()
     -- collectibles grid (cursor frame k = cell k, from (10,36) by 20)
     for i = st.top, math.min(#view.items, st.top + COLS * ROWS) - 1 do
@@ -3785,6 +6164,7 @@ end
       local l = view.desc[st.dscroll + i]
       if not l then break end
       text(l[1], 160, 48 + (i - 1) * lh, l[2])
+      icons_at(l, 160, 48 + (i - 1) * lh)
     end
     layer(L_DESC_UP, st.dscroll > 0)
     layer(L_DESC_DOWN, st.dscroll + rows < #view.desc)
@@ -3798,6 +6178,7 @@ end
       for i, l in ipairs(view.tdesc) do
         if i > 3 then break end
         text(l[1], 16, 204 + (i - 1) * lh, l[2])
+        icons_at(l, 16, 204 + (i - 1) * lh)
       end
       layer(L_TRINKET_UP, st.tsel > 0)
       layer(L_TRINKET_DOWN, st.tsel < #view.trinkets - 1)
@@ -3809,6 +6190,7 @@ end
       for i, l in ipairs(view.pdesc) do
         if i > 3 then break end
         text(l[1], 160, 204 + (i - 1) * lh, l[2])
+        icons_at(l, 160, 204 + (i - 1) * lh)
       end
       layer(L_POCKET_UP, st.psel > 0)
       layer(L_POCKET_DOWN, st.psel < #view.pockets - 1)
@@ -3996,6 +6378,7 @@ end
     for i, l in ipairs(box.lines) do
       local c = l[2]
       font:DrawStringScaled(l[1], ix, iy + 32 + (i - 1) * lh, INFO_SCALE, INFO_SCALE, KColor(c[1], c[2], c[3], 1), 0, false)
+      draw_icons(l, ix, iy + 32 + (i - 1) * lh, INFO_SCALE)
     end
   end
 
@@ -4060,6 +6443,23 @@ end)()
     s:Load(path, true)
     return s:IsLoaded() and s or nil
   end
+  -- REP+ 1.9.7.22 changed the order of the lines (resume, options, My Stuff, exit). "unintrusive pause menu" (workshop
+  -- 2769063897) followed on 5 Dec 2026; its version 1.7 and older have options, My Stuff, resume, exit in the picture.
+  -- With such a copy the menu keeps the older order: else OPTIONS is lit and the button resumes the game.
+  local function old_order()
+    for _, dir in ipairs {"unintrusive-pause-menu", "unintrusive pause menu", "unintrusive pause menu_2769063897",
+                          "unintrusive-pause-menu_2769063897"} do
+      local xml = C.readfile("rom:/mods/" .. dir .. "/metadata.xml")
+      if xml and xml:find("<id>%s*2769063897") then
+        local a, b = xml:match("<version>%s*(%d+)%.?(%d*)")
+        a, b = tonumber(a), tonumber(b) or 0
+        return a ~= nil and (a < 1 or a == 1 and b <= 7)
+      end
+    end
+    return false
+  end
+  local OLD_LINE = {[0] = 2, 0, 1, 3}  -- resume, options, My Stuff, exit -> the picture's line in the older order
+  local old
   function _isaaclua_pause_small(anim, frame, idx, seed_on)
     if not REPENTANCE_PLUS then return false end
     if spr == nil then
@@ -4068,6 +6468,7 @@ end)()
       local path = "gfx/ui/pausescreen_small.anm2"
       spr = load(path)
       own = not spr
+      old = not own and old_order()
       if own then path = "gfx/ui/repplus/pausescreen_small.anm2"; spr = load(path) end
       if not spr then spr = false
       else
@@ -4100,13 +6501,13 @@ end)()
       end
     end
     if idle then
-      cur:SetFrame("Cursor", idx)
+      cur:SetFrame("Cursor", old and OLD_LINE[idx] or idx)
       cur:RenderLayer(2, pos)
     end
     if not own then  -- null CompletionWidget where the mod put it
       local wx, wy = spr:_NullPos(0)
-      if not wx then return true, -1000, -1000 end
-      return true, pos.X + wx, pos.Y + wy, 1
+      if not wx then return true, -1000, -1000, 1, old end
+      return true, pos.X + wx, pos.Y + wy, 1, old
     end
     -- REP+ null CompletionWidget is (-214, -72); the Switch screen is 54 narrower, so the widget would cover
     -- the menu paper there: it goes above the seed paper instead
@@ -4117,11 +6518,15 @@ end)()
 
 -- Repentance+ MODS paper on the main menu (REP+ GameMenu.anm2 layers ModsTab / ModsText): main.c calls this
 -- after Menu_Game::Render with the menu's position, draws the button icon at the returned point (REP+ null
--- ModsButton) and opens the Mods menu with that button. Only while the isaac-repplus mod is on.
+-- ModsButton) and opens the Mods menu with that button. Without the isaac-repplus mod: api.lua's paper.
 ;(function()
   local spr
+  local plain = _isaaclua_mods_widget  -- api.lua: the same paper from the game's own art
   function _isaaclua_mods_widget(x, y)
-    if not REPENTANCE_PLUS then return false end
+    if not REPENTANCE_PLUS then if plain then return plain(x, y) end return false end  -- all three values
+    -- the first run of a launch has to begin with REP+ on already: DAILY RUN picks the seed and the character, and the
+    -- first floor is made, before POST_GAME_STARTED
+    REPPLUS_START()
     if not spr then
       spr = Sprite()
       spr:Load("gfx/ui/repplus/modswidget.anm2", true)
@@ -4140,8 +6545,10 @@ end)()
 -- Menu_DailyRun; main.c gives the spot and whether the daily run is open (greyed otherwise)
 ;(function()
   local spr
+  local plain = _isaaclua_daily_item
   function _isaaclua_daily_item(x, y, open)
-    if not REPENTANCE_PLUS then return false end
+    if not REPENTANCE_PLUS then if plain then return plain(x, y, open) end return false end
+    if _isaaclua_online_item and _isaaclua_online_item(x, y) then return true, true end  -- src/netlobby_art.lua
     if spr == nil then
       spr = Sprite()
       spr:Load("gfx/ui/repplus/dailyitem.anm2", true)

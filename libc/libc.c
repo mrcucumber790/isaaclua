@@ -18,6 +18,7 @@
 
 const char *modfs_safe_path(const char *in, char *out, size_t cap);  // src/modfs.c
 const char *modfs_resolve(const char *path, char *buf, size_t cap);    // src/modfs.c
+_Bool modfs_find(const char *path, char *out, size_t cap);
 
 /* ------------------------------------------------------------------ FILE */
 
@@ -29,16 +30,13 @@ struct isaaclua_FILE {
 
 FILE *fopen(const char *path, const char *mode) {
     if (!mode || mode[0] != 'r' || strchr(mode, '+')) return NULL;  // read-only
-    char safe[1024];
+    char safe[1024], real[1024];
     nnfs_FileHandle h;
+    if (path && strncmp(path, "rom:/mods/", 10) == 0)  // a mod's own file, in any case as on PC (require "Scripts.Foo")
+        path = modfs_find(path, real, sizeof real) ? real : NULL;
     if (!path || !modfs_safe_path(path, safe, sizeof safe) || nnfs_OpenFile(&h, safe, NNFS_OPEN_READ) != 0) {
-        /* a mod's own file in another case (require "Scripts.Foo" for scripts/foo.lua): PC ignores case */
-        char real[1024];
-        if (!path || strncmp(path, "rom:/mods/", 10) != 0 || !modfs_resolve(path, real, sizeof real) ||
-            !modfs_safe_path(real, safe, sizeof safe) || nnfs_OpenFile(&h, safe, NNFS_OPEN_READ) != 0) {
-            errno = 2;  // ENOENT
-            return NULL;
-        }
+        errno = 2;  // ENOENT
+        return NULL;
     }
     int64_t size = 0;
     FILE *f = NULL;
@@ -58,6 +56,15 @@ FILE *fopen(const char *path, const char *mode) {
     nnfs_CloseFile(h);
     if (!f) errno = 5;  // EIO
     return f;
+}
+
+/* loadlib.c: is there such a file? (without reading it: require() opens it right after) */
+int isaaclua_readable(const char *path) {
+    char real[1024];
+    if (strncmp(path, "rom:/mods/", 10) == 0) return modfs_find(path, real, sizeof real);
+    FILE *f = fopen(path, "r");
+    if (f) fclose(f);
+    return f != NULL;
 }
 
 FILE *freopen(const char *path, const char *mode, FILE *f) {

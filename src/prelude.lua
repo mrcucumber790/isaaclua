@@ -50,6 +50,7 @@ end
 function Vector_mt:Resize(len) local v = self:Resized(len); self.X, self.Y = v.X, v.Y end
 function Vector_mt:Clamp(x1, y1, x2, y2) local v = self:Clamped(x1, y1, x2, y2); self.X, self.Y = v.X, v.Y end
 function Vector.FromAngle(deg) local r = math.rad(deg); return vec(math.cos(r), math.sin(r)) end
+if core.vector_open then vec = core.vector_open(Vector_mt, getmetatable(Vector)) end  -- vector.c: the same in C
 Vector.Zero = vec(0, 0)
 Vector.One = vec(1, 1)
 
@@ -59,6 +60,7 @@ Color_mt.__index = Color_mt
 Color = setmetatable({}, {__class = Color_mt, __call = function(_, r, g, b, a, ro, go, bo)
   return setmetatable({R = r or 1, G = g or 1, B = b or 1, A = a or 1, RO = ro or 0, GO = go or 0, BO = bo or 0}, Color_mt)
 end})
+if core.color_open then core.color_open(Color_mt, getmetatable(Color)) end  -- vector.c: the same in C
 Color.Default = Color(1, 1, 1, 1)
 -- colorize (R, G, B, amount) is kept as CR CG CB CA; Sprite.Color and Entity:SetColor pass it to the engine
 function Color_mt:SetTint(r, g, b, a) self.R, self.G, self.B, self.A = r, g, b, a end
@@ -137,7 +139,7 @@ function room:GetFrameCount() return g.RoomFrameCount() end
 local game = {}
 function game:GetFrameCount() return g.GetFrameCount() end
 function game:GetPlayer(i) return Isaac.GetPlayer(i) end
-function game:GetNumPlayers() return g.GetNumPlayers() end
+game.GetNumPlayers = g.GetNumPlayers  -- (takes no argument)
 function game:IsGreedMode() return g.IsGreedMode() end
 function game:GetRoom() return room end
 function Game() return game end
@@ -154,6 +156,7 @@ local function traceback(e) return debug.traceback(tostring(e), 2) end
 do
 -- tell C which keys an engine callback id has callbacks for (main.c cb_key_ok): Runs for other keys are skipped
 local function send_keys(id)
+  if core.callbacks_changed then core.callbacks_changed() end  -- main.c env_guard rebuilds its list of callbacks
   if type(id) ~= "number" or id < 0 or id >= 80 or not core.callback_keys then return end
   local keys, seen = {}, {}
   for _, cb in ipairs(callbacks[id] or {}) do
@@ -251,17 +254,14 @@ end
 
 -- key: value the callback's optional parameter is compared with (entity type / variant, cache flag...).
 -- mods whose screen drawing is laid out for PC's 480x270 at least: shrunk to fit the Switch's screen
--- isaaclua.ini pc_screen (on by default): every mod sees PC's 480x270 screen and its drawing is mapped onto
+-- isaaclua.ini pc_screen = 1 (off by default since 1.0.15): every mod sees PC's 480x270 screen and its drawing is mapped onto
 -- the Switch's 426x240 (sprite.c g_ui_pc); not the loader's own code and REP+ (drawn for the real screen)
 local ui_scales = setmetatable({}, {__index = function(t, name)
   if core.pc_screen and core.pc_screen() and name ~= "isaaclua" and name ~= "isaac-repplus" then return "pc" end
   if name == "Mod Config Menu" then return core.menu_scale and core.menu_scale() end
 end})
-rawset(ui_scales, 0, false)  -- [0]: the running callback's scale, put back after a nested Run (no new local: the main chunk is at 200)
-local running_mod = nil  -- the mod whose callback is running (api.lua: per-mod input quirks)
 -- isaaclua.ini perf = 1: time spent in each mod's callbacks, read and reset by PerfReport
-local perf_on = core.perf()
-debug.getregistry()["isaaclua.set_perf"] = function(on) perf_on = core.perf(on and true or false) end
+debug.getregistry()["isaaclua.set_perf"] = function(on) core.perf(on and true or false) end
 local perf_ticks = {}
 local function PerfReport(ticks_per_ms, frames)
   local list = {}
@@ -277,7 +277,7 @@ end
 -- as PC's resources/scripts/main.lua: a callback's param matches when either side is nil or -1 or both are
 -- equal, and the first callback that returns a value ends the run (later mods' callbacks are skipped).
 -- The loader's own callbacks (mod._isaaclua_internal: game behaviour done in Lua) still run after that.
-local Run
+local Run, ModsChanged
 local function HasCallbacks(id) local l = callbacks[id]; return l ~= nil and #l > 0 end
 do  -- (the main chunk is at Lua's 200-local limit)
 local function param_match(a, b) return a == nil or b == nil or a == -1 or b == -1 or a == b end
@@ -287,63 +287,56 @@ local function param_match(a, b) return a == nil or b == nil or a == -1 or b == 
 local by_key = setmetatable({}, {__mode = "k"})  -- list -> {[key] = matching callbacks}
 local NIL_KEY = {}
 local raw_type = type
-local scale_of = {}  -- mod name -> ui scale or false
-local function matching(list, key)
+-- A matching list as C runs it (native.c run_list): four values per callback, {function, mod, flags, scale}.
+-- flags: 1 = the loader's own, 2 = its mod reads the movement keys as four directions (api.lua move_pressed). scale: "pc", a number,
+-- or false. The callbacks of mods switched off (mods_off) are left out: ModsChanged drops the lists.
+local FOUR_WAY = {["Mod Config Menu"] = true, ["Mod Config Menu (Standalone)"] = true}
+local function is_internal(cb)
+  if cb.internal == nil then
+    cb.internal = raw_type(cb.mod) == "table" and rawget(cb.mod, "_isaaclua_internal") and true or false
+  end
+  return cb.internal
+end
+-- POST_RENDER runs in two places (main.c render_mods): mods' callbacks after the room and under the HUD, as on
+-- PC, the loader's own and the Repentance+ layer's (they draw parts of the HUD) after HUD::Render. Those of a
+-- negative priority go before the mods' (entities of content/entities2.xml, which belong to the room).
+-- render_phase: nil = all at once, 1 = after the HUD, 2 = after the room.
+local render_phase
+function SetRenderPhase(p) render_phase = p end
+local function in_hud_phase(cb)
+  return cb.priority >= 0 and (is_internal(cb) or raw_type(cb.mod) == "table" and rawget(cb.mod, "Name") == "isaac-repplus")
+end
+local function matching(list, key, phase)
   local cache = by_key[list]
-  if not cache then cache = {}; by_key[list] = cache end
+  if not cache then cache = {{}, {}, {}}; by_key[list] = cache end
+  cache = cache[(phase or 0) + 1]
   local k = key == nil and NIL_KEY or key
   local m = cache[k]
   if m then return m end
   m = {}
   for i = 1, #list do
     local cb = list[i]
-    if param_match(cb.param, key) then
-      if cb.internal == nil then
-        cb.internal = raw_type(cb.mod) == "table" and rawget(cb.mod, "_isaaclua_internal") and true or false
-      end
-      m[#m + 1] = cb
+    if param_match(cb.param, key) and not (cb.dir and mods_off[cb.dir]) and not (phase and in_hud_phase(cb) ~= (phase == 1)) then
+      local mod, n = cb.mod, #m
+      local name = mod and mod.Name
+      m[n + 1], m[n + 2] = cb.fn, mod or false
+      m[n + 3] = (is_internal(cb) and 1 or 0) + (name and FOUR_WAY[name] and 2 or 0)
+      m[n + 4] = name and ui_scales[name] or false
     end
   end
   cache[k] = m
   return m
 end
-function Run(id, key, ...)
-  local list = callbacks[id]
-  if not list then return end
-  local m = matching(list, key)
-  local result
-  for i = 1, #m do
-    local cb = m[i]
-    local internal = cb.internal
-    if (result == nil or internal) and not (cb.dir and mods_off[cb.dir]) then
-      local mod = cb.mod
-      local scale
-      if mod then
-        local name = mod.Name
-        scale = scale_of[name]
-        if scale == nil then scale = ui_scales[name] or false; scale_of[name] = scale end
-      end
-      local outer_scale = rawget(ui_scales, 0)
-      if scale ~= outer_scale then core.ui_scale(scale or 1); rawset(ui_scales, 0, scale) end
-      local outer = running_mod
-      running_mod = mod
-      local t0 = perf_on and core.tick()
-      local ok, r = xpcall(cb.fn, traceback, mod, ...)
-      if t0 then
-        local name = mod and mod.Name or "?"
-        perf_ticks[name] = (perf_ticks[name] or 0) + core.tick() - t0
-      end
-      running_mod = outer
-      if rawget(ui_scales, 0) ~= outer_scale then core.ui_scale(outer_scale or 1); rawset(ui_scales, 0, outer_scale) end
-      if not ok then
-        core.error((mod and mod.Name or "?") .. ": " .. tostring(r))
-      elseif r ~= nil and result == nil and not internal then
-        result = r
-      end
-    end
-  end
-  return result
-end
+function ModsChanged() for list in pairs(by_key) do by_key[list] = nil end end
+-- Run(id, key, ...): calls each matching callback with (mod, ...), gives the first result that is not nil. After it only
+-- the loader's own ones run. In C (native.c c_run): hundreds of times a frame. The first two functions: an error in a
+-- callback; the time a callback took (isaaclua.ini perf = 1).
+Run = core.make_run(traceback, function(mod, e)
+  core.error((mod and mod.Name or "?") .. ": " .. tostring(e))
+end, function(mod, ticks)
+  local name = mod and mod.Name or "?"
+  perf_ticks[name] = (perf_ticks[name] or 0) + ticks
+end, callbacks, by_key, function(id, key) return matching(callbacks[id], key, id == 2 and render_phase) end, NIL_KEY)
 -- mods' own callbacks (string ids or vanilla ones run by hand): the first non-nil result wins
 function Isaac.RunCallbackWithParam(id, param, ...)
   local list = callbacks[id]
@@ -358,6 +351,10 @@ function Isaac.RunCallbackWithParam(id, param, ...)
 end
 end
 function Isaac.RunCallback(id, ...) return Isaac.RunCallbackWithParam(id, nil, ...) end
+if core.callback_gate then
+  Isaac.RunCallbackWithParam = core.callback_gate(callbacks, Isaac.RunCallbackWithParam)
+  Isaac.RunCallback = core.callback_gate(callbacks, Isaac.RunCallback)
+end
 function Isaac.GetCallbacks(id)
   local out = {}
   for i, cb in ipairs(callbacks[id] or {}) do
@@ -406,8 +403,8 @@ local function LoadMod(dir, name, all_mods_path)
 end
 
 -- src/api.lua follows (same chunk) and returns these to the C side
-local exports = {Run = Run, HasCallbacks = HasCallbacks, LoadMod = LoadMod, PerfReport = PerfReport,
-  SetModOff = function(dir, off) mods_off[dir] = off or nil end,
+local exports = {Callbacks = callbacks, SetRenderPhase = SetRenderPhase, Run = Run, HasCallbacks = HasCallbacks, LoadMod = LoadMod, PerfReport = PerfReport,
+  SetModOff = function(dir, off) mods_off[dir] = off or nil; ModsChanged() end,
   -- the Mods menu switched on a mod that was off at the start: its main.lua runs now, as on PC when the
   -- Mods menu is left (require() then finds it too). What the game itself reads from content/ (items,
   -- entities, players...) waits for the next start.

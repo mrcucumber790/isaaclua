@@ -15,11 +15,19 @@ extern bool g_in_entity_render;  // POST_*_RENDER of an entity is running (keys:
 extern u32 g_render_frames;   // Isaac.GetFrameCount()
 
 void api_open(lua_State *L);
+void isaaclua_save_wait(void);    // native.c: the thread that writes the mods' data is done
+void isaaclua_save_forget(void);  // and the files may hold something else than the mods wrote
 void api_set_vector_ctor(lua_State *L);
 void api_push_entity(lua_State *L, u8 *e);
+int api_action_to_pc(u32 action);  // the game's action number -> ButtonAction (PC)
 u8 *api_player(int index);
 bool api_entity_alive(const u8 *e, s32 type);
 int api_room_index(const u8 *e);
+void *isaaclua_heap_alloc(void *ud, void *ptr, size_t osize, size_t nsize);  // luaheap.c: Lua's own heap
+void isaaclua_heap_stats(size_t *chunks, size_t *used);
+extern u8 isaaclua_lua_heap;  // isaaclua.ini lua_heap
+int api_ent_field(lua_State *L);  // api.c: core.ent_field
+int api_ent_last(lua_State *L);   // api.c: core.ent_last
 bool isaaclua_mem_ok(const void *p, size_t n, bool write);  // index in the room's entity list or -1
 void api_report_missing(lua_State *L, const char *what);
 u8 *api_entity_ptr(lua_State *L, int idx);   // engine pointer of a live Entity userdata, else NULL
@@ -38,6 +46,7 @@ void modfs_set_mod_off(const char *mod_dir, bool off);
 size_t modfs_count(void);
 const char *modfs_safe_path(const char *in, char *out, size_t cap);
 const char *modfs_resolve(const char *path, char *buf, size_t cap);
+bool modfs_find(const char *path, char *out, size_t cap);  // the real path of a mod's file (rom:/mods/...) in any case
 void *modfs_hook(void *orig);
 void modfs_set_menu_anm2(const char *real);  // the main menu anm2 (main.c), in the save data
 
@@ -52,6 +61,16 @@ bool isaaclua_save_store(const char *file, const char *data, size_t len);
 bool isaaclua_save_store_early(const char *file, const char *data, size_t len);  // also before the game mounts it
 extern bool g_engine_ready;   // set on the first game update: sprites may load from then on
 
+/* shader.c: mod shaders (content/shaders.xml) */
+void shader_open(lua_State *L);     // core.shader_*
+void shader_exports(lua_State *L);  // the prelude's exports are on the stack top
+void shader_hooked(bool on);
+void shader_update(void);           // game update: compiles, makes the targets
+void shader_push(void);             // Game::Render, before the room
+void shader_apply(lua_State *L);    // Game::Render, after everything
+void shader_frame_end(void);        // after Game::Render
+extern u8 isaaclua_mod_shaders;     // isaaclua.ini mod_shaders
+
 /* keyboard.c: on-screen keyboard and pad-to-key bindings */
 void kb_filter_npad(void *state, u32 id);  // after each nn::hid::GetNpadState of the game
 void kb_frame(void);                        // HUD render, before POST_RENDER
@@ -62,6 +81,11 @@ void kb_load_config(void);
 bool kb_key_down(int key);
 bool kb_key_triggered(int key);
 bool kb_is_open(void);
+bool kb_console_open(void);  // console mode: the debug console is open, the game stands still
+void kb_console(bool on);
+float kb_console_top(void);  // the console's height above its keys
+void kb_resume(void);        // after the system keyboard
+void syskb_update(void);     // native.c: opens the system keyboard the console asked for
 bool kb_mouse(float *x, float *y, int *buttons);  // cursor mode on: its screen position, buttons 1 left / 2 right
 bool kb_pad_down(int button);  // PC Controller.* ids 0-15
 bool kb_pad_triggered(int button);
@@ -71,6 +95,7 @@ void ui_scale_point(float *x, float *y);
 void ui_scale_xy(float *sx, float *sy);  // a size (sprite scale, text scale) in the running mod's scale
 float ui_unscale_x(float x);          // a real screen position as the running mod sees it
 float ui_unscale_y(float y);
+extern uint32_t g_daily_date;        // isaaclua.ini daily_date = YYYYMMDD
 extern bool g_pc_screen;             // isaaclua.ini pc_screen = 1
 extern float g_menu_scale;           // isaaclua.ini "menu_scale", 0 = fit the screen
 extern char g_mod_language[8];       // isaaclua.ini "language", empty = the game's

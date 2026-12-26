@@ -30,6 +30,12 @@
 #include "ltm.h"
 #include "lvm.h"
 
+int luaB_next (lua_State *L);  /* (isaaclua) lbaselib.c, for OP_TFORCALL */
+int luaB_ipairsaux (lua_State *L);
+/* (isaaclua) src/api.c, for luaV_finishget */
+_Bool isaaclua_fast_index (lua_State *L, const TValue *o, const TValue *key, const TValue *tm, StkId val);
+_Bool isaaclua_fast_index_obj (lua_State *L, const TValue *o, const TValue *key, const TValue *tm, StkId val);  /* src/native.c */
+
 
 /* limit for table tag-method chains (to avoid loops) */
 #define MAXTAGLOOP	2000
@@ -167,6 +173,8 @@ void luaV_finishget (lua_State *L, const TValue *t, TValue *key, StkId val,
       tm = luaT_gettmbyobj(L, t, TM_INDEX);
       if (ttisnil(tm))
         luaG_typeerror(L, t, "index");  /* no metamethod */
+      if (ttisfulluserdata(t) && isaaclua_fast_index(L, t, key, tm, val))
+        return;  /* (isaaclua) an entity's method or field */
       /* else will try the metamethod */
     }
     else {  /* 't' is a table */
@@ -179,6 +187,8 @@ void luaV_finishget (lua_State *L, const TValue *t, TValue *key, StkId val,
       /* else will try the metamethod */
     }
     if (ttisfunction(tm)) {  /* is metamethod a function? */
+      if (ttisCclosure(tm) && isaaclua_fast_index_obj(L, t, key, tm, val))
+        return;  /* (isaaclua) a method or number field of an API object */
       luaT_callTM(L, tm, t, key, val, 1);  /* call it */
       return;
     }
@@ -788,6 +798,9 @@ void luaV_execute (lua_State *L) {
   LClosure *cl;
   TValue *k;
   StkId base;
+#if defined(__GNUC__) && !defined(LUA_USE_SWITCH)
+#include "ljumptab.h"  /* isaaclua */
+#endif
   ci->callstatus |= CIST_FRESH;  /* fresh invocation of 'luaV_execute" */
  newframe:  /* reentry point when frame changes (call/return) */
   lua_assert(ci == L->ci);
@@ -983,7 +996,7 @@ void luaV_execute (lua_State *L) {
         TValue *rc = RKC(i);
         lua_Integer ib; lua_Integer ic;
         if (tointeger(rb, &ib) && tointeger(rc, &ic)) {
-          setivalue(ra, luaV_shiftl(ib, -ic));
+          setivalue(ra, luaV_shiftl(ib, intop(-, 0, ic)));
         }
         else { Protect(luaT_trybinTM(L, rb, rc, ra, TM_SHR)); }
         vmbreak;
@@ -1241,12 +1254,36 @@ void luaV_execute (lua_State *L) {
       }
       vmcase(OP_TFORCALL) {
         StkId cb = ra + 3;  /* call base */
+        /* (isaaclua) pairs / next / ipairs over a table without the call of the C function: mods loop over their
+        ** lists hundreds of times a frame. Same results; a hook (profiler) still sees the calls. */
+        if (ttislcf(ra) && ttistable(ra + 1) && !L->hookmask) {
+          if (fvalue(ra) == luaB_next) {
+            int n = GETARG_C(i);
+            setobjs2s(L, cb, ra + 2);
+            if (!luaH_next(L, hvalue(ra + 1), cb)) { setnilvalue(cb); setnilvalue(cb + 1); }
+            for (; n > 2; n--) setnilvalue(cb + n - 1);
+            goto l_tforfast;
+          }
+          else if (fvalue(ra) == luaB_ipairsaux && ttisinteger(ra + 2)) {
+            lua_Integer k = intop(+, ivalue(ra + 2), 1);
+            const TValue *v = luaH_getint(hvalue(ra + 1), k);
+            if (!ttisnil(v) || hvalue(ra + 1)->metatable == NULL) {
+              int n = GETARG_C(i);
+              if (ttisnil(v)) { setnilvalue(cb); }
+              else { setivalue(cb, k); }
+              setobj2s(L, cb + 1, v);
+              for (; n > 2; n--) setnilvalue(cb + n - 1);
+              goto l_tforfast;
+            }
+          }
+        }
         setobjs2s(L, cb+2, ra+2);
         setobjs2s(L, cb+1, ra+1);
         setobjs2s(L, cb, ra);
         L->top = cb + 3;  /* func. + 2 args (state and index) */
         Protect(luaD_call(L, cb, GETARG_C(i)));
         L->top = ci->top;
+       l_tforfast:
         i = *(ci->u.l.savedpc++);  /* go to next instruction */
         ra = RA(i);
         lua_assert(GET_OPCODE(i) == OP_TFORLOOP);

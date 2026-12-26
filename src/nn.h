@@ -61,6 +61,13 @@ uint32_t nnro_LoadModule(struct nnro_Module *m, const void *image, void *buf, si
 uint32_t nnro_LookupModuleSymbol(uintptr_t *out, const struct nnro_Module *m, const char *name)
     __asm__("_ZN2nn2ro18LookupModuleSymbolEPmPKNS0_6ModuleEPKc");
 void *nnosGetCurrentThread(void) __asm__("_ZN2nn2os16GetCurrentThreadEv");
+/* nn::os::ThreadType is 0x1c0 bytes; as the game's curl calls them */
+uint32_t nnosCreateThread(void *thread, void (*fn)(void *), void *arg, void *stack, size_t stack_size, int priority);
+void nnosDestroyThread(void *thread);
+void nnosStartThread(void *thread);
+void nnosWaitThread(void *thread);
+int nnosGetThreadPriority(const void *thread);
+void nnosSleepThread(int64_t ns);
 
 /* debug build only (screenshots of the autotest): exported by nnSdk, not imported by the game itself */
 uint32_t nnalbum_Initialize(void) __asm__("_ZN2nn5album10InitializeEv");

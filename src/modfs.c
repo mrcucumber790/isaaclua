@@ -97,12 +97,15 @@ static void add_file(const char *rel, const char *real) {
     f->off = false;
 }
 
-static void build_hash(void) {
-    free(s_hash);
-    s_hash_cap = 16;
-    while (s_hash_cap < s_count * 2) s_hash_cap *= 2;
-    s_hash = (u32 *)calloc(s_hash_cap, sizeof *s_hash);
-    for (size_t i = 0; i < s_count; i++) {
+static void build_hash(size_t from) {  // the files from here on are new (0: all anew)
+    if (!s_hash || s_hash_cap < s_count * 2 || !from) {
+        free(s_hash);
+        s_hash_cap = 16;
+        while (s_hash_cap < s_count * 2) s_hash_cap *= 2;
+        s_hash = (u32 *)calloc(s_hash_cap, sizeof *s_hash);
+        from = 0;
+    }
+    for (size_t i = from; i < s_count; i++) {
         if (s_files[i].off) continue;
         size_t h = djb2(s_files[i].rel) & (s_hash_cap - 1);
         while (s_hash[h]) {
@@ -122,6 +125,129 @@ static const ModFile *find(const char *rel_lower) {
         h = (h + 1) & (s_hash_cap - 1);
     }
     return NULL;
+}
+
+/* The folders below rom:/mods/ as they were read once: rom:/ does not change while the game runs, and each look costs a call
+ * into the system's file service. require() asks for a module in every mod in turn, and before this each miss was an open that
+ * failed plus the folders on the way read again, an entry at a time (39 mods: 1100 times over at the start). */
+typedef struct {
+    char *path;   // full path, no trailing '/'
+    char *names;  // for each entry 'd' (folder) or 'f', its name, 0
+    u32 count;
+} Listing;
+static Listing *s_dirs;
+static size_t s_ndirs, s_dirs_cap;
+static u32 *s_dirs_hash;  // open addressing, 1 + index into s_dirs
+static size_t s_dirs_hash_cap;
+static bool s_dirs_busy;  // the game opens files on other threads too: whoever comes second reads for itself instead of waiting
+
+static bool read_dir(const char *dir, Listing *out) {  // a folder that is not there: no entries
+    char safe[1024];
+    out->names = NULL, out->count = 0;
+    if (!modfs_safe_path(dir, safe, sizeof safe)) return true;
+    nnfs_DirectoryHandle d;
+    if (nnfs_OpenDirectory(&d, safe, NNFS_DIR_DIRECTORIES | NNFS_DIR_FILES) != 0) return true;
+    enum { kBatch = 48 };
+    nnfs_DirectoryEntry *ents = (nnfs_DirectoryEntry *)malloc(kBatch * sizeof *ents);
+    size_t len = 0, cap = 0;
+    bool ok = ents != NULL;
+    s64 n = 0;
+    while (ok && nnfs_ReadDirectory(&n, ents, d, kBatch) == 0 && n > 0)
+        for (s64 i = 0; ok && i < n; i++) {
+            size_t l = strlen(ents[i].name) + 1;
+            if (len + l + 1 > cap) {
+                cap = (len + l + 1) * 2;
+                char *m = (char *)realloc(out->names, cap);
+                if (!m) { ok = false; break; }
+                out->names = m;
+            }
+            out->names[len] = ents[i].type == 0 ? 'd' : 'f';
+            memcpy(out->names + len + 1, ents[i].name, l);
+            len += l + 1, out->count++;
+        }
+    nnfs_CloseDirectory(d);
+    free(ents);
+    if (!ok) free(out->names), out->names = NULL, out->count = 0;
+    return ok;
+}
+/* the folder's listing: kept (hold s_dirs_busy), NULL without memory */
+static const Listing *dir_listing(const char *dir) {
+    size_t h = djb2(dir);
+    if (s_dirs_hash_cap)
+        for (size_t k = h & (s_dirs_hash_cap - 1); s_dirs_hash[k]; k = (k + 1) & (s_dirs_hash_cap - 1))
+            if (strcmp(s_dirs[s_dirs_hash[k] - 1].path, dir) == 0) return &s_dirs[s_dirs_hash[k] - 1];
+    if (s_ndirs == s_dirs_cap) {
+        size_t cap = s_dirs_cap ? s_dirs_cap * 2 : 128;
+        Listing *m = (Listing *)realloc(s_dirs, cap * sizeof *m);
+        if (!m) return NULL;
+        s_dirs = m;
+        u32 *t = (u32 *)calloc(cap * 2, sizeof *t);
+        if (!t) return NULL;
+        for (size_t i = 0; i < s_ndirs; i++) {
+            size_t k = djb2(s_dirs[i].path) & (cap * 2 - 1);
+            while (t[k]) k = (k + 1) & (cap * 2 - 1);
+            t[k] = (u32)i + 1;
+        }
+        free(s_dirs_hash);
+        s_dirs_hash = t, s_dirs_hash_cap = cap * 2, s_dirs_cap = cap;
+    }
+    Listing *l = &s_dirs[s_ndirs];
+    if (!(l->path = dupstr(dir))) return NULL;
+    if (!read_dir(dir, l)) {
+        free(l->path);
+        return NULL;
+    }
+    size_t k = h & (s_dirs_hash_cap - 1);
+    while (s_dirs_hash[k]) k = (k + 1) & (s_dirs_hash_cap - 1);
+    s_dirs_hash[k] = (u32)++s_ndirs;
+    return l;
+}
+static bool eq_ci(const char *a, const char *b) {
+    for (; *a && *b; a++, b++)
+        if (lower(*a) != lower(*b)) return false;
+    return !*a && !*b;
+}
+/* the entry `name` of a listing, its own spelling first, else in any case (PC's file system ignores case) */
+static const char *in_listing(const Listing *l, const char *name, bool folder) {
+    const char *ci = NULL, *e = l->names;
+    for (u32 i = 0; i < l->count; i++, e += strlen(e) + 1) {
+        if (*e != (folder ? 'd' : 'f')) continue;
+        if (strcmp(e + 1, name) == 0) return e + 1;
+        if (!ci && eq_ci(e + 1, name)) ci = e + 1;
+    }
+    return ci;
+}
+/* A file or folder below rom:/mods/ (`path` normalised) in any case: the game asks for "content/gfx/CharacterMenu.anm2", the mod
+ * ships "charactermenu.anm2". out = its real path, or false. */
+static bool find_ci(const char *path, bool folder, char *out, size_t cap) {
+    if (strncmp(path, "rom:/mods/", 10) != 0 || cap < 16) return false;
+    bool mine = !__atomic_exchange_n(&s_dirs_busy, true, __ATOMIC_ACQUIRE), ok = path[10] != 0;
+    memcpy(out, "rom:/mods", 10);
+    size_t o = 9;
+    for (const char *p = path + 10; ok && *p;) {
+        const char *q = strchr(p, '/');
+        size_t l = q ? (size_t)(q - p) : strlen(p);
+        char seg[300];
+        if (l >= sizeof seg) { ok = false; break; }
+        memcpy(seg, p, l);
+        seg[l] = 0;
+        Listing own = {0};
+        const Listing *d = mine ? dir_listing(out) : read_dir(out, &own) ? &own : NULL;
+        const char *e = d ? in_listing(d, seg, q ? true : folder) : NULL;
+        if (!e || o + strlen(e) + 2 > cap) ok = false;
+        else o += (size_t)snprintf(out + o, cap - o, "/%s", e);
+        free(own.names);
+        p = q ? q + 1 : p + l;
+    }
+    if (mine) __atomic_store_n(&s_dirs_busy, false, __ATOMIC_RELEASE);
+    return ok;
+}
+/* a file of a mod by the path a mod's Lua gives, for fopen and require() */
+bool modfs_find(const char *path, char *out, size_t cap) {
+    char n[1024];
+    if (strlen(path) >= sizeof n) return false;
+    normalise(path, n);
+    return find_ci(n, false, out, cap);
 }
 
 /* depth-first walk of dir (full path, no trailing '/'); rel = path below resources/ so far */
@@ -155,39 +281,17 @@ static void scan(const char *dir, const char *rel, int depth) {
     free(all);
 }
 
-static bool same_ci(const char *a, const char *b) {
-    for (; *a && *b; a++, b++)
-        if ((*a | (*a >= 'A' && *a <= 'Z' ? 0x20 : 0)) != *b) return false;
-    return !*a && !*b;
-}
-
-/* dir = mod_dir + the entry matching `lower` in any case ("Resources/": PC is case-insensitive) */
-static void sub_dir(const char *mod_dir, const char *lower, char *dir, size_t size) {
-    snprintf(dir, size, "%s%s", mod_dir, lower);
-    char safe[1024];
-    if (!modfs_safe_path(mod_dir, safe, sizeof safe)) return;
-    nnfs_DirectoryHandle d;
-    if (nnfs_OpenDirectory(&d, safe, NNFS_DIR_DIRECTORIES) != 0) return;
-    nnfs_DirectoryEntry *e = (nnfs_DirectoryEntry *)malloc(sizeof *e);
-    s64 n = 0;
-    while (e && nnfs_ReadDirectory(&n, e, d, 1) == 0 && n > 0)
-        if (same_ci(e->name, lower)) {
-            snprintf(dir, size, "%s%s", mod_dir, e->name);
-            break;
-        }
-    nnfs_CloseDirectory(d);
-    free(e);
-}
-
 void modfs_add_mod(const char *mod_dir) {  // "rom:/mods/<name>/"
     char dir[700];
     size_t before = s_count;
     /* as on PC Repentance: resources-dlc3/ first (the first file of a path wins), then resources/ */
-    sub_dir(mod_dir, "resources-dlc3", dir, sizeof dir);
-    scan(dir, "", 0);
-    sub_dir(mod_dir, "resources", dir, sizeof dir);
-    scan(dir, "", 0);
-    if (s_count != before) build_hash();
+    static const char *const kSub[] = {"resources-dlc3", "resources"};
+    for (int i = 0; i < 2; i++) {
+        char want[700];
+        snprintf(want, sizeof want, "%s%s", mod_dir, kSub[i]);
+        if (find_ci(want, true, dir, sizeof dir)) scan(dir, "", 0);  // ("Resources/" too)
+    }
+    if (s_count != before) build_hash(before);
 }
 
 /* the Mods menu switched a mod while the game runs: its files stop (or start) replacing the game's for what
@@ -198,7 +302,7 @@ void modfs_set_mod_off(const char *mod_dir, bool off) {
     for (size_t i = 0; i < s_count; i++)
         if (strncmp(s_files[i].real, mod_dir, n) == 0) s_files[i].off = off, found++;
     if (!found && !off) modfs_add_mod(mod_dir);
-    else build_hash();
+    else build_hash(0);
 }
 
 /* forget every mod's files (the switches became known after the first scan: modfs_add_mod again for the mods on) */
@@ -225,71 +329,6 @@ static char *game_dup(const char *s) {  // new[] copy: the game frees the result
     return r;
 }
 
-static bool eq_ci(const char *a, const char *b) {
-    for (; *a && *b; a++, b++)
-        if (lower(*a) != lower(*b)) return false;
-    return !*a && !*b;
-}
-
-/* A path into a mod folder in any case: the game asks for "content/gfx/CharacterMenu.anm2" (PC's file
- * system ignores case), the mod ships "charactermenu.anm2". Each segment after rom:/mods/ is looked up
- * in its folder ignoring case; results (found or not) are cached by the lowercased path. */
-#define kCiCache 512
-static struct { char *key; char *real; bool found; } s_ci[kCiCache];  // key = lowercased path
-static bool resolve_ci(char *buf, size_t cap) {
-    char low[1024];
-    size_t n = strlen(buf);
-    if (n >= sizeof low) return false;
-    for (size_t i = 0; i <= n; i++) low[i] = lower(buf[i]);
-    size_t slot = djb2(low) & (kCiCache - 1);
-    if (s_ci[slot].key && strcmp(s_ci[slot].key, low) == 0) {
-        if (!s_ci[slot].found) return false;
-        if (strlen(s_ci[slot].real) + 1 > cap) return false;
-        strcpy(buf, s_ci[slot].real);
-        return true;
-    }
-    char out[1024];
-    size_t o = 10;
-    memcpy(out, buf, 10);  // "rom:/mods/"
-    out[o] = 0;
-    bool ok = true;
-    const char *p = buf + 10;
-    nnfs_DirectoryEntry *e = (nnfs_DirectoryEntry *)malloc(sizeof *e);
-    while (ok && *p && e) {
-        const char *q = strchr(p, '/');
-        size_t l = q ? (size_t)(q - p) : strlen(p);
-        char seg[300];
-        if (l >= sizeof seg) { ok = false; break; }
-        memcpy(seg, p, l);
-        seg[l] = 0;
-        char safe[1024], dir[1024];
-        snprintf(dir, sizeof dir, "%.*s", (int)(o > 10 ? o - 1 : o), out);  // parent, no trailing '/'
-        if (o == 10) snprintf(dir, sizeof dir, "rom:/mods/");
-        bool hit = false;
-        nnfs_DirectoryHandle d;
-        if (modfs_safe_path(dir, safe, sizeof safe) && nnfs_OpenDirectory(&d, safe, NNFS_DIR_DIRECTORIES | NNFS_DIR_FILES) == 0) {
-            s64 k = 0;
-            while (nnfs_ReadDirectory(&k, e, d, 1) == 0 && k > 0)
-                if (eq_ci(e->name, seg)) {
-                    hit = true;
-                    break;
-                }
-            nnfs_CloseDirectory(d);
-        }
-        if (!hit || o + strlen(e->name) + 2 >= sizeof out) { ok = false; break; }
-        o += (size_t)snprintf(out + o, sizeof out - o, "%s%s", e->name, q ? "/" : "");
-        p = q ? q + 1 : p + l;
-    }
-    free(e);
-    ok = ok && file_exists(out) && strlen(out) + 1 <= cap;
-    free(s_ci[slot].key);
-    free(s_ci[slot].real);
-    s_ci[slot].key = dupstr(low), s_ci[slot].found = ok, s_ci[slot].real = ok ? dupstr(out) : NULL;
-    if (ok && !s_ci[slot].real) free(s_ci[slot].key), s_ci[slot].key = NULL;
-    if (ok) strcpy(buf, out);
-    return ok;
-}
-
 /* the real path of a mod file for the game path p, or NULL (then the game looks it up itself) */
 /* our own anm2 for the main menu (main.c menu_anm2_write): a game path to a file in the save data */
 static const char kMenuAnm2Path[] = "gfx/ui/main menu/isaaclua_menu.anm2";
@@ -302,8 +341,12 @@ const char *modfs_resolve(const char *p, char *buf, size_t cap) {
     normalise(p, buf);
     if (s_menu_anm2 && (eq_ci(buf, kMenuAnm2Path) || (strncmp(buf, "resources/", 10) == 0 && eq_ci(buf + 10, kMenuAnm2Path))))
         return s_menu_anm2;
-    if (strncmp(buf, "rom:/mods/", 10) == 0)
-        return file_exists(buf) || resolve_ci(buf, cap) ? buf : NULL;
+    if (strncmp(buf, "rom:/mods/", 10) == 0) {
+        if (file_exists(buf)) return buf;
+        char real[1024];
+        if (!find_ci(buf, false, real, sizeof real) || strlen(real) + 1 > cap) return NULL;
+        return strcpy(buf, real);
+    }
     if (!s_count) return NULL;
     for (char *c = buf; *c; c++) *c = lower(*c);
     const char *rel = buf;

@@ -92,7 +92,7 @@ do
     EM.MoveDiagonally = function(e, speed_) if not (e.Type == 3) then return prev_gen_EntityFamiliar_MoveDiagonally and prev_gen_EntityFamiliar_MoveDiagonally(e, speed_) or nil end speed_ = speed_ or 0  return gen_EntityFamiliar_MoveDiagonally(ptr(e), speed_) end end
   do local gen_EntityFamiliar_PickEnemyTarget = native("_ZN15IsaacRepentance15Entity_Familiar17pick_enemy_targetEfijRKN4KAGE4Math7Vector2Ef", "_pfiuVf", "EntityFamiliar.PickEnemyTarget", nil)
     local prev_gen_EntityFamiliar_PickEnemyTarget = EM.PickEnemyTarget
-    EM.PickEnemyTarget = function(e, maxdistance_, frameinterval_, flags_, conedir_, coneangle_) if not (e.Type == 3) then return prev_gen_EntityFamiliar_PickEnemyTarget and prev_gen_EntityFamiliar_PickEnemyTarget(e, maxdistance_, frameinterval_, flags_, conedir_, coneangle_) or nil end maxdistance_ = maxdistance_ or 0 if frameinterval_ == nil then frameinterval_ = 13 end if flags_ == nil then flags_ = 0 end if conedir_ == nil then conedir_ = Vector.Zero end if coneangle_ == nil then coneangle_ = 15 end  return gen_EntityFamiliar_PickEnemyTarget(ptr(e), maxdistance_, frameinterval_, flags_, conedir_, coneangle_) end end
+    EM.PickEnemyTarget = function(e, maxdistance_, frameinterval_, flags_, conedir_, coneangle_) if not (e.Type == 3) then return prev_gen_EntityFamiliar_PickEnemyTarget and prev_gen_EntityFamiliar_PickEnemyTarget(e, maxdistance_, frameinterval_, flags_, conedir_, coneangle_) or nil end maxdistance_ = maxdistance_ or 0 frameinterval_ = frameinterval_ or 13 flags_ = flags_ or 0 conedir_ = conedir_ or Vector.Zero coneangle_ = coneangle_ or 15  return gen_EntityFamiliar_PickEnemyTarget(ptr(e), maxdistance_, frameinterval_, flags_, conedir_, coneangle_) end end
   do local gen_EntityFamiliar_PlayChargeAnim = native("_ZN15IsaacRepentance15Entity_Familiar16play_charge_animENS_10eDirectionE", "_pi", "EntityFamiliar.PlayChargeAnim", nil)
     local prev_gen_EntityFamiliar_PlayChargeAnim = EM.PlayChargeAnim
     EM.PlayChargeAnim = function(e, dir_) if not (e.Type == 3) then return prev_gen_EntityFamiliar_PlayChargeAnim and prev_gen_EntityFamiliar_PlayChargeAnim(e, dir_) or nil end dir_ = dir_ or 0  return gen_EntityFamiliar_PlayChargeAnim(ptr(e), dir_) end end
@@ -134,7 +134,7 @@ do
     EM.KillUnique = function(e) if not (e.Type >= 10 and e.Type < 1000) then return prev_gen_EntityNPC_KillUnique and prev_gen_EntityNPC_KillUnique(e) or nil end  return gen_EntityNPC_KillUnique(ptr(e)) end end
   do local gen_EntityNPC_MakeChampion = native("_ZN15IsaacRepentance10Entity_NPC12MakeChampionEjib", "_puib", "EntityNPC.MakeChampion", nil)
     local prev_gen_EntityNPC_MakeChampion = EM.MakeChampion
-    EM.MakeChampion = function(e, seed_, championcoloridx_, init_) if not (e.Type >= 10 and e.Type < 1000) then return prev_gen_EntityNPC_MakeChampion and prev_gen_EntityNPC_MakeChampion(e, seed_, championcoloridx_, init_) or nil end seed_ = seed_ or 0 if championcoloridx_ == nil then championcoloridx_ = -1 end if init_ == nil then init_ = false end  return gen_EntityNPC_MakeChampion(ptr(e), seed_, championcoloridx_, init_) end end
+    EM.MakeChampion = function(e, seed_, championcoloridx_, init_) if not (e.Type >= 10 and e.Type < 1000) then return prev_gen_EntityNPC_MakeChampion and prev_gen_EntityNPC_MakeChampion(e, seed_, championcoloridx_, init_) or nil end seed_ = seed_ or 0 championcoloridx_ = championcoloridx_ or -1 if init_ == nil then init_ = false end  return gen_EntityNPC_MakeChampion(ptr(e), seed_, championcoloridx_, init_) end end
   do local gen_EntityNPC_PlaySound = native("_ZN15IsaacRepentance10Entity_NPC10play_soundENS_12eSoundEffectEfibf", "_pifibf", "EntityNPC.PlaySound", nil)
     local prev_gen_EntityNPC_PlaySound = EM.PlaySound
     EM.PlaySound = function(e, id_, volume_, framedelay_, loop_, pitch_) if not (e.Type >= 10 and e.Type < 1000) then return prev_gen_EntityNPC_PlaySound and prev_gen_EntityNPC_PlaySound(e, id_, volume_, framedelay_, loop_, pitch_) or nil end id_ = id_ or 0 volume_ = volume_ or 0 framedelay_ = framedelay_ or 0 pitch_ = pitch_ or 0  return gen_EntityNPC_PlaySound(ptr(e), id_, volume_, framedelay_, loop_, pitch_) end end
@@ -236,7 +236,7 @@ do
     EM.AnimateTrapdoor = function(e) if not (e.Type == 1) then return prev_gen_EntityPlayer_AnimateTrapdoor and prev_gen_EntityPlayer_AnimateTrapdoor(e) or nil end  return gen_EntityPlayer_AnimateTrapdoor(ptr(e)) end end
   do local gen_EntityPlayer_CanAddCollectible = native("_ZNK15IsaacRepentance13Entity_Player17CanAddCollectibleENS_16eCollectibleTypeE", "bpi", "EntityPlayer.CanAddCollectible", false)
     local prev_gen_EntityPlayer_CanAddCollectible = EM.CanAddCollectible
-    EM.CanAddCollectible = function(e, type_) if not (e.Type == 1) then return prev_gen_EntityPlayer_CanAddCollectible and prev_gen_EntityPlayer_CanAddCollectible(e, type_) or false end if type_ == nil then type_ = CollectibleType.COLLECTIBLE_NULL end  return gen_EntityPlayer_CanAddCollectible(ptr(e), type_) end end
+    EM.CanAddCollectible = function(e, type_) if not (e.Type == 1) then return prev_gen_EntityPlayer_CanAddCollectible and prev_gen_EntityPlayer_CanAddCollectible(e, type_) or false end type_ = type_ or CollectibleType.COLLECTIBLE_NULL  return gen_EntityPlayer_CanAddCollectible(ptr(e), type_) end end
   do local gen_EntityPlayer_CanPickBlackHearts = native("_ZN15IsaacRepentance13Entity_Player18CanPickBlackHeartsEv", "bp", "EntityPlayer.CanPickBlackHearts", false)
     local prev_gen_EntityPlayer_CanPickBlackHearts = EM.CanPickBlackHearts
     EM.CanPickBlackHearts = function(e) if not (e.Type == 1) then return prev_gen_EntityPlayer_CanPickBlackHearts and prev_gen_EntityPlayer_CanPickBlackHearts(e) or false end  return gen_EntityPlayer_CanPickBlackHearts(ptr(e)) end end
@@ -296,7 +296,7 @@ do
     EM.GetNPCTarget = function(e) if not (e.Type == 1) then return prev_gen_EntityPlayer_GetNPCTarget and prev_gen_EntityPlayer_GetNPCTarget(e) or nil end  return gen_EntityPlayer_GetNPCTarget(ptr(e)) end end
   do local gen_EntityPlayer_HasInvincibility = native("_ZN15IsaacRepentance13Entity_Player16HasInvincibilityEm", "bpi", "EntityPlayer.HasInvincibility", false)
     local prev_gen_EntityPlayer_HasInvincibility = EM.HasInvincibility
-    EM.HasInvincibility = function(e, flags_) if not (e.Type == 1) then return prev_gen_EntityPlayer_HasInvincibility and prev_gen_EntityPlayer_HasInvincibility(e, flags_) or false end if flags_ == nil then flags_ = 0 end  return gen_EntityPlayer_HasInvincibility(ptr(e), flags_) end end
+    EM.HasInvincibility = function(e, flags_) if not (e.Type == 1) then return prev_gen_EntityPlayer_HasInvincibility and prev_gen_EntityPlayer_HasInvincibility(e, flags_) or false end flags_ = flags_ or 0  return gen_EntityPlayer_HasInvincibility(ptr(e), flags_) end end
   do local gen_EntityPlayer_HasTimedItem = native("_ZN15IsaacRepentance13Entity_Player12HasTimedItemEv", "bp", "EntityPlayer.HasTimedItem", false)
     local prev_gen_EntityPlayer_HasTimedItem = EM.HasTimedItem
     EM.HasTimedItem = function(e) if not (e.Type == 1) then return prev_gen_EntityPlayer_HasTimedItem and prev_gen_EntityPlayer_HasTimedItem(e) or false end  return gen_EntityPlayer_HasTimedItem(ptr(e)) end end
@@ -320,7 +320,7 @@ do
     EM.IsPosInSpotLight = function(e, position_) if not (e.Type == 1) then return prev_gen_EntityPlayer_IsPosInSpotLight and prev_gen_EntityPlayer_IsPosInSpotLight(e, position_) or false end position_ = position_ or Vector(0, 0)  return gen_EntityPlayer_IsPosInSpotLight(ptr(e), position_) end end
   do local gen_EntityPlayer_NeedsCharge = native("_ZNK15IsaacRepentance13Entity_Player11NeedsChargeEi", "bpi", "EntityPlayer.NeedsCharge", false)
     local prev_gen_EntityPlayer_NeedsCharge = EM.NeedsCharge
-    EM.NeedsCharge = function(e, activeslot_) if not (e.Type == 1) then return prev_gen_EntityPlayer_NeedsCharge and prev_gen_EntityPlayer_NeedsCharge(e, activeslot_) or false end if activeslot_ == nil then activeslot_ = ActiveSlot.SLOT_PRIMARY end  return gen_EntityPlayer_NeedsCharge(ptr(e), activeslot_) end end
+    EM.NeedsCharge = function(e, activeslot_) if not (e.Type == 1) then return prev_gen_EntityPlayer_NeedsCharge and prev_gen_EntityPlayer_NeedsCharge(e, activeslot_) or false end activeslot_ = activeslot_ or ActiveSlot.SLOT_PRIMARY  return gen_EntityPlayer_NeedsCharge(ptr(e), activeslot_) end end
   do local gen_EntityPlayer_RemoveBlackHeart = native("_ZN15IsaacRepentance13Entity_Player16RemoveBlackHeartEi", "_pi", "EntityPlayer.RemoveBlackHeart", nil)
     local prev_gen_EntityPlayer_RemoveBlackHeart = EM.RemoveBlackHeart
     EM.RemoveBlackHeart = function(e, blackheart_) if not (e.Type == 1) then return prev_gen_EntityPlayer_RemoveBlackHeart and prev_gen_EntityPlayer_RemoveBlackHeart(e, blackheart_) or nil end blackheart_ = blackheart_ or 0  return gen_EntityPlayer_RemoveBlackHeart(ptr(e), blackheart_) end end
@@ -365,7 +365,7 @@ do
     EM.Revive = function(e) if not (e.Type == 1) then return prev_gen_EntityPlayer_Revive and prev_gen_EntityPlayer_Revive(e) or nil end  return gen_EntityPlayer_Revive(ptr(e)) end end
   do local gen_EntityPlayer_SetActiveCharge = native("_ZN15IsaacRepentance13Entity_Player15SetActiveChargeEii", "_pii", "EntityPlayer.SetActiveCharge", nil)
     local prev_gen_EntityPlayer_SetActiveCharge = EM.SetActiveCharge
-    EM.SetActiveCharge = function(e, charge_, activeslot_) if not (e.Type == 1) then return prev_gen_EntityPlayer_SetActiveCharge and prev_gen_EntityPlayer_SetActiveCharge(e, charge_, activeslot_) or nil end charge_ = charge_ or 0 if activeslot_ == nil then activeslot_ = ActiveSlot.SLOT_PRIMARY end  return gen_EntityPlayer_SetActiveCharge(ptr(e), charge_, activeslot_) end end
+    EM.SetActiveCharge = function(e, charge_, activeslot_) if not (e.Type == 1) then return prev_gen_EntityPlayer_SetActiveCharge and prev_gen_EntityPlayer_SetActiveCharge(e, charge_, activeslot_) or nil end charge_ = charge_ or 0 activeslot_ = activeslot_ or ActiveSlot.SLOT_PRIMARY  return gen_EntityPlayer_SetActiveCharge(ptr(e), charge_, activeslot_) end end
   do local gen_EntityPlayer_SetCard = native("_ZN15IsaacRepentance13Entity_Player7SetCardEiNS_5eCardE", "_pii", "EntityPlayer.SetCard", nil)
     local prev_gen_EntityPlayer_SetCard = EM.SetCard
     EM.SetCard = function(e, slotid_, id_) if not (e.Type == 1) then return prev_gen_EntityPlayer_SetCard and prev_gen_EntityPlayer_SetCard(e, slotid_, id_) or nil end slotid_ = slotid_ or 0 id_ = id_ or 0  return gen_EntityPlayer_SetCard(ptr(e), slotid_, id_) end end
@@ -395,7 +395,7 @@ do
     EM.ThrowHeldEntity = function(e, velocity_) if not (e.Type == 1) then return prev_gen_EntityPlayer_ThrowHeldEntity and prev_gen_EntityPlayer_ThrowHeldEntity(e, velocity_) or nil end velocity_ = velocity_ or Vector(0, 0)  return gen_EntityPlayer_ThrowHeldEntity(ptr(e), velocity_) end end
   do local gen_EntityPlayer_TriggerBookOfVirtues = native("_ZN15IsaacRepentance13Entity_Player20TriggerBookOfVirtuesENS_16eCollectibleTypeEi", "_pii", "EntityPlayer.TriggerBookOfVirtues", nil)
     local prev_gen_EntityPlayer_TriggerBookOfVirtues = EM.TriggerBookOfVirtues
-    EM.TriggerBookOfVirtues = function(e, type_, charge_) if not (e.Type == 1) then return prev_gen_EntityPlayer_TriggerBookOfVirtues and prev_gen_EntityPlayer_TriggerBookOfVirtues(e, type_, charge_) or nil end if type_ == nil then type_ = CollectibleType.COLLECTIBLE_NULL end if charge_ == nil then charge_ = 0 end  return gen_EntityPlayer_TriggerBookOfVirtues(ptr(e), type_, charge_) end end
+    EM.TriggerBookOfVirtues = function(e, type_, charge_) if not (e.Type == 1) then return prev_gen_EntityPlayer_TriggerBookOfVirtues and prev_gen_EntityPlayer_TriggerBookOfVirtues(e, type_, charge_) or nil end type_ = type_ or CollectibleType.COLLECTIBLE_NULL charge_ = charge_ or 0  return gen_EntityPlayer_TriggerBookOfVirtues(ptr(e), type_, charge_) end end
   do local gen_EntityPlayer_TryHoldEntity = native("_ZN15IsaacRepentance13Entity_Player13TryHoldEntityEPNS_6EntityE", "bpp", "EntityPlayer.TryHoldEntity", false)
     local prev_gen_EntityPlayer_TryHoldEntity = EM.TryHoldEntity
     EM.TryHoldEntity = function(e, entity_) if not (e.Type == 1) then return prev_gen_EntityPlayer_TryHoldEntity and prev_gen_EntityPlayer_TryHoldEntity(e, entity_) or false end  return gen_EntityPlayer_TryHoldEntity(ptr(e), entity_) end end
@@ -410,10 +410,10 @@ do
     EM.TryUseKey = function(e) if not (e.Type == 1) then return prev_gen_EntityPlayer_TryUseKey and prev_gen_EntityPlayer_TryUseKey(e) or false end  return gen_EntityPlayer_TryUseKey(ptr(e)) end end
   do local gen_EntityPlayer_UseCard = native("_ZN15IsaacRepentance13Entity_Player7UseCardENS_5eCardEj", "_piu", "EntityPlayer.UseCard", nil)
     local prev_gen_EntityPlayer_UseCard = EM.UseCard
-    EM.UseCard = function(e, id_, useflags_) if not (e.Type == 1) then return prev_gen_EntityPlayer_UseCard and prev_gen_EntityPlayer_UseCard(e, id_, useflags_) or nil end id_ = id_ or 0 if useflags_ == nil then useflags_ = 0 end  return gen_EntityPlayer_UseCard(ptr(e), id_, useflags_) end end
+    EM.UseCard = function(e, id_, useflags_) if not (e.Type == 1) then return prev_gen_EntityPlayer_UseCard and prev_gen_EntityPlayer_UseCard(e, id_, useflags_) or nil end id_ = id_ or 0 useflags_ = useflags_ or 0  return gen_EntityPlayer_UseCard(ptr(e), id_, useflags_) end end
   do local gen_EntityPlayer_UsePill = native("_ZN15IsaacRepentance13Entity_Player7UsePillENS_11ePillEffectENS_10ePillColorEj", "_piiu", "EntityPlayer.UsePill", nil)
     local prev_gen_EntityPlayer_UsePill = EM.UsePill
-    EM.UsePill = function(e, id_, pillcolor_, useflags_) if not (e.Type == 1) then return prev_gen_EntityPlayer_UsePill and prev_gen_EntityPlayer_UsePill(e, id_, pillcolor_, useflags_) or nil end id_ = id_ or 0 pillcolor_ = pillcolor_ or 0 if useflags_ == nil then useflags_ = 0 end  return gen_EntityPlayer_UsePill(ptr(e), id_, pillcolor_, useflags_) end end
+    EM.UsePill = function(e, id_, pillcolor_, useflags_) if not (e.Type == 1) then return prev_gen_EntityPlayer_UsePill and prev_gen_EntityPlayer_UsePill(e, id_, pillcolor_, useflags_) or nil end id_ = id_ or 0 pillcolor_ = pillcolor_ or 0 useflags_ = useflags_ or 0  return gen_EntityPlayer_UsePill(ptr(e), id_, pillcolor_, useflags_) end end
   do local gen_EntityPlayer_UsePoopSpell = native("_ZN15IsaacRepentance13Entity_Player12UsePoopSpellENS0_14ePoopSpellTypeE", "_pi", "EntityPlayer.UsePoopSpell", nil)
     local prev_gen_EntityPlayer_UsePoopSpell = EM.UsePoopSpell
     EM.UsePoopSpell = function(e, type_) if not (e.Type == 1) then return prev_gen_EntityPlayer_UsePoopSpell and prev_gen_EntityPlayer_UsePoopSpell(e, type_) or nil end type_ = type_ or 0  return gen_EntityPlayer_UsePoopSpell(ptr(e), type_) end end
@@ -436,7 +436,7 @@ do
   do local gen_Level_CanStageHaveCurseOfLabyrinth = native("_ZN15IsaacRepentance5Level28CanStageHaveCurseOfLabyrinthENS_11eLevelStageE", "bpi", "Level.CanStageHaveCurseOfLabyrinth", false)
     if rawget(level, "CanStageHaveCurseOfLabyrinth") == nil then level.CanStageHaveCurseOfLabyrinth = function(e, stage_) stage_ = stage_ or 0  return gen_Level_CanStageHaveCurseOfLabyrinth(gp(), stage_) end end end
   do local gen_Level_ChangeRoom = native("_ZN15IsaacRepentance5Level10ChangeRoomEii", "_pii", "Level.ChangeRoom", nil)
-    if rawget(level, "ChangeRoom") == nil then level.ChangeRoom = function(e, roomindex_, dimension_) roomindex_ = roomindex_ or 0 if dimension_ == nil then dimension_ = -1 end  return gen_Level_ChangeRoom(gp(), roomindex_, dimension_) end end end
+    if rawget(level, "ChangeRoom") == nil then level.ChangeRoom = function(e, roomindex_, dimension_) roomindex_ = roomindex_ or 0 dimension_ = dimension_ or -1  return gen_Level_ChangeRoom(gp(), roomindex_, dimension_) end end end
   do local gen_Level_ForceHorsemanBoss = native("_ZN15IsaacRepentance5Level17ForceHorsemanBossEj", "bpu", "Level.ForceHorsemanBoss", false)
     if rawget(level, "ForceHorsemanBoss") == nil then level.ForceHorsemanBoss = function(e, seed_) seed_ = seed_ or 0  return gen_Level_ForceHorsemanBoss(gp(), seed_) end end end
   do local gen_Level_GetEnterPosition = native("_ZNK15IsaacRepentance5Level16GetEnterPositionEv", "vp", "Level.GetEnterPosition", Vector(0, 0))
@@ -466,7 +466,7 @@ do
   do local gen_Room_DamageGrid = native("_ZN15IsaacRepentance4Room10DamageGridEii", "bpii", "Room.DamageGrid", false)
     if rawget(room, "DamageGrid") == nil then room.DamageGrid = function(e, index_, damage_) index_ = index_ or 0 damage_ = damage_ or 0  return gen_Room_DamageGrid(roomp(), index_, damage_) end end end
   do local gen_Room_FindFreePickupSpawnPosition = native("_ZNK15IsaacRepentance4Room27FindFreePickupSpawnPositionERKN4KAGE4Math7Vector2Efbb", "vpVfbb", "Room.FindFreePickupSpawnPosition", Vector(0, 0))
-    if rawget(room, "FindFreePickupSpawnPosition") == nil then room.FindFreePickupSpawnPosition = function(e, pos_, initialstep_, avoidactiveentities_, allowpits_) pos_ = pos_ or Vector(0, 0) if initialstep_ == nil then initialstep_ = 0 end if avoidactiveentities_ == nil then avoidactiveentities_ = false end if allowpits_ == nil then allowpits_ = false end  return gen_Room_FindFreePickupSpawnPosition(roomp(), pos_, initialstep_, avoidactiveentities_, allowpits_) end end end
+    if rawget(room, "FindFreePickupSpawnPosition") == nil then room.FindFreePickupSpawnPosition = function(e, pos_, initialstep_, avoidactiveentities_, allowpits_) pos_ = pos_ or Vector(0, 0) initialstep_ = initialstep_ or 0 if avoidactiveentities_ == nil then avoidactiveentities_ = false end if allowpits_ == nil then allowpits_ = false end  return gen_Room_FindFreePickupSpawnPosition(roomp(), pos_, initialstep_, avoidactiveentities_, allowpits_) end end end
   do local gen_Room_GetBrokenWatchState = native("_ZNK15IsaacRepentance4Room19GetBrokenWatchStateEv", "ip", "Room.GetBrokenWatchState", 0)
     if rawget(room, "GetBrokenWatchState") == nil then room.GetBrokenWatchState = function(e)  return gen_Room_GetBrokenWatchState(roomp()) end end end
   do local gen_Room_GetClampedGridIndex = native("_ZNK15IsaacRepentance4Room19GetClampedGridIndexERKN4KAGE4Math7Vector2E", "ipV", "Room.GetClampedGridIndex", 0)

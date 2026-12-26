@@ -106,9 +106,13 @@ bool remote_config(void) {
 
 /* ------------------------------------------------------------ network thread */
 
+/* a link that died without a word (Wi-Fi) must not hold the thread: at most what surely fits is sent at a time (POLLOUT is
+ * raised from 2 KB of free buffer on), and a buffer that stays full for 15 s ends the connection */
 static bool send_all(int s, const char *p, size_t n) {
     while (n) {
-        long k = nnsocketSend(s, p, n, 0);
+        struct nn_pollfd f = {s, 4, 0};  // POLLOUT
+        if (nnsocketPoll(&f, 1, 15000) <= 0) return false;
+        long k = nnsocketSend(s, p, n < 2048 ? n : 2048, 0);
         if (k <= 0) return false;
         p += k, n -= (size_t)k;
     }
@@ -154,7 +158,7 @@ static void session(int s) {
     static char *payload;
     if (!payload) payload = malloc(CMD_MAX + 32);
     if (!payload) return;
-    int idle = 0;
+    int idle = 0, silent = 0;  // in 50 ms
     for (;;) {
         if (get_flag(&s_res_ready)) {  // "<id>\n<text>" as one frame
             char head[64];
@@ -173,7 +177,7 @@ static void session(int s) {
             long k = nnsocketRecv(s, s_in + s_in_n, CMD_MAX + 64 - s_in_n, 0);
             if (k <= 0) return;
             s_in_n += (size_t)k;
-            idle = 0;
+            idle = silent = 0;
             char type;
             int got;
             while ((got = take_frame(&type, payload, CMD_MAX + 32)) == 1) {
@@ -188,7 +192,9 @@ static void session(int s) {
                 }
             }
             if (got < 0) return;
-        } else if (++idle >= 200) {  // 10 s of silence: a ping keeps NAT and the relay's timeout happy
+        } else if (++silent >= 500) {  // the relay answers every ping: 25 s without a byte is a dead link
+            return;
+        } else if (++idle >= 160) {  // 8 s of silence: a ping keeps NAT and the relay's timeout happy
             idle = 0;
             if (!send_frame(s, 'P', "", 0, NULL, 0)) return;
         }
@@ -392,6 +398,8 @@ static uint32_t sd_mount(void);
 /* core.remote_fs(dir) -> text: free/total space of the save data, the folder's files, and a test write step by step */
 int remote_fs(lua_State *L) {
     const char *dir = luaL_optstring(L, 1, "sdmc:/isaaclua");
+    /* nn::fs ends the game when asked for the free space of rom:/ (HW 2026-11-05, 2026-12-23) */
+    if (strncmp(dir, "sdmc:/", 6) && strncmp(dir, "sd:/", 4)) return luaL_error(L, "remote_fs: only sdmc:/ and sd:/");
     luaL_Buffer b;
     luaL_buffinit(L, &b);
     char line[1024];
@@ -423,6 +431,7 @@ int remote_fs(lua_State *L) {
     } else luaL_addstring(&b, "cannot open the folder\n");
     if (strncmp(dir, "sdmc:/", 6) != 0) return luaL_pushresult(&b), 1;
     const char *p = "sdmc:/isaaclua/_fstest.dat";
+    isaaclua_save_wait();
     nnfs_DeleteFile(p);
     uint32_t c = nnfs_CreateFile(p, 16), o = 1, w = 1, k;
     nnfs_FileHandle h;
@@ -447,6 +456,9 @@ int remote_rm(lua_State *L) {
     bool sd = strncmp(p, "sd:/", 4) == 0 && p[4];
     if (!sd && (strncmp(p, "sdmc:/", 6) != 0 || !p[6])) return luaL_error(L, "only sdmc:/<path> or sd:/<path>");
     if (strstr(p, "..")) return luaL_error(L, "no ..");
+    /* an unmounted "sd" is no error code but an abort of the game (2002-6905) */
+    if (sd && !nnfs_IsMounted("sd") && sd_mount()) return luaL_error(L, "no SD card access");
+    isaaclua_save_wait(), isaaclua_save_forget();
     uint32_t r = nnfs_DeleteDirectoryRecursively(p);
     if (r) r = nnfs_DeleteFile(p);
     uint32_t c = sd ? 0 : nnfs_CommitSaveData("sdmc");
@@ -487,13 +499,15 @@ static void make_parents(const char *p) {
     }
 }
 /* core.remote_put(path, base64, offset) -> nn::Result, size written: writes the decoded bytes at offset into
- * sd:/<path>; offset 0 starts the file anew (folders made as needed). Chunks are sent in order. */
+ * sd:/<path> (or sdmc:/<name> in the save data); offset 0 starts the file anew (folders made as needed). Chunks are sent in order. */
 int remote_put(lua_State *L) {
     size_t n;
     const char *p = luaL_checkstring(L, 1), *s = luaL_checklstring(L, 2, &n);
     int64_t off = luaL_optinteger(L, 3, 0);
-    if (!sd_path(p)) return luaL_error(L, "only sd:/<path>");
-    uint32_t r = sd_mount();
+    /* "sdmc:/<name>" = a file in the game's save data (to put back a backed-up saved run), committed after */
+    bool save = strncmp(p, "sdmc:/", 6) == 0 && p[6] && !strchr(p + 6, '/') && !strstr(p, "..");
+    if (!save && !sd_path(p)) return luaL_error(L, "only sd:/<path> or sdmc:/<name>");
+    uint32_t r = save ? 0 : sd_mount();
     if (r) return lua_pushinteger(L, r), 1;
     u8 *buf = malloc(n / 4 * 3 + 3);
     if (!buf) return luaL_error(L, "out of memory");
@@ -506,8 +520,9 @@ int remote_put(lua_State *L) {
         acc = acc << 6 | (u32)v, bits += 6;
         if (bits >= 8) bits -= 8, buf[k++] = (u8)(acc >> bits);
     }
+    isaaclua_save_wait(), isaaclua_save_forget();
     if (off == 0) {
-        make_parents(p);
+        if (!save) make_parents(p);
         nnfs_DeleteFile(p);
         r = nnfs_CreateFile(p, 0);
     }
@@ -517,6 +532,7 @@ int remote_put(lua_State *L) {
         r = nnfs_WriteFile(h, off, buf, k, &opt);
         nnfs_CloseFile(h);
     }
+    if (save && !r) r = nnfs_CommitSaveData("sdmc");
     free(buf);
     lua_pushinteger(L, r);
     lua_pushinteger(L, (lua_Integer)k);

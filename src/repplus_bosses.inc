@@ -46,6 +46,8 @@
 #define RP_BEAST_SITE_DOUBLE 0x12b638u  /* after ANM2::Play("DoubleShot"), w8 = 10 */
 #define RP_BEAST_SITE_SUCK_RND1 0x12b47cu
 #define RP_BEAST_SITE_SUCK_RND2 0x12b4a4u
+#define RP_BEAST_SITE_SURFACE 0x128608u /* after ANM2::Play("TransitionSurface"), then the side u8 +0x190 is flipped */
+#define RP_ROOM 0x21550               /* Room * in Game; its corners: x +0x1c / +0x24 */
 #define RP_HUSH_SITE_WIGGLE 0x19d4c0u
 #define RP_NEEDLE_SITE 0x1eda6cu
 #define RP_CODWORM_SITE 0x1d635cu
@@ -71,9 +73,56 @@ static __attribute__((used)) uintptr_t s_rpb_delirium_site;
 static u32 s_rpb_delirium_calls;
 static u32 s_rpb_beast_calls, s_rpb_suck_calls, s_rpb_hush_calls, s_rpb_needle_calls, s_rpb_cod_calls;
 
+/* Trapdoor + detonating bomb softlock, REP+ 1.9.7.19: Entity_Player::PlayExtraAnimation (.16 0x7ac180, .20 0x7b4940)
+ * got a priority there: Trapdoor and LightTravel (the way into a trapdoor or a light beam) are 10, every other
+ * animation 0, and a lower one does not replace a higher one until the "extra animation" flag is cleared. In
+ * 1.7.9b being hurt replaces Trapdoor with Hit; the trapdoor then waits for its animation for ever. The flag is
+ * +0x1710 here (.20 +0x139c); each copy of PlayExtraAnimation in Repentance.nro ends with
+ * ANM2::Play(player + 0x50, name, true). */
+#define kPlayer_Anm 0x50
+#define kPlayer_ExtraAnim 0x1710
+#define kPlayer_Twin 0x2580
+static u32 s_rpb_trapdoor_calls;
+
+static bool rpb_travel_busy(u8 *p, const void *anm) {
+    return p && p + kPlayer_Anm == anm && p[kPlayer_ExtraAnim] &&
+           (s_rpb_is_playing(anm, "Trapdoor") || s_rpb_is_playing(anm, "LightTravel"));
+}
+static bool rpb_travel_anim_kept(const void *anm, const char *name) {
+    u8 *g = game_ptr();
+    if (!g || !name || !s_rpb_is_playing) return false;
+    u8 **p = *(u8 ***)(g + 0x25c50), **end = *(u8 ***)(g + 0x25c58);
+    for (; p && p < end; p++) {
+        if (!*p || (!rpb_travel_busy(*p, anm) && !rpb_travel_busy(*(u8 **)(*p + kPlayer_Twin), anm))) continue;
+        return strcmp(name, "Trapdoor") && strcmp(name, "LightTravel");
+    }
+    return false;
+}
+
+/* The Beast comes up 120 inside the left (side 1) or right (0) edge. 1.7.9b takes the other side than last time, and with
+ * its phase skipped by a lot of damage it came up on the player; REP+ 1.9.7.22 (0x59f0e5) takes the edge farther from the
+ * nearest living player, the other side only at a tie. The code after Play flips +0x190, so the opposite is stored. */
+static void rpb_beast_side(u8 *beast) {
+    u8 *g = game_ptr();
+    if (!g || !beast) return;
+    const u8 *room = *(u8 **)(g + RP_ROOM);
+    float l = *(const float *)(room + 0x1c) + 120.0f, r = *(const float *)(room + 0x24) - 120.0f, dl = 1e9f, dr = 1e9f;
+    for (u8 **p = *(u8 ***)(g + 0x25c50), **end = *(u8 ***)(g + 0x25c58); p && p < end; p++) {
+        if ((*p)[0x1c3]) continue;
+        float x = *(const float *)(*p + 0x310), a = x < l ? l - x : x - l, b = x < r ? r - x : x - r;
+        if (a < dl) dl = a;
+        if (b < dr) dr = b;
+    }
+    if (dl != dr) beast[0x190] = !(dl > dr);
+}
+
 /* ANM2::Play(anm, name, force); returns where the caller continues */
-HIDDEN __attribute__((used)) uintptr_t rpb_anm_play_c(void *anm, const char *name, bool force, uintptr_t lr) {
+HIDDEN __attribute__((used)) uintptr_t rpb_anm_play_c(void *anm, const char *name, bool force, uintptr_t lr, u8 *self) {
     uintptr_t off = lr - RP.base;
+    if (RP.on && (off == RP_CAMILLO_SITE_1 || off == RP_CAMILLO_SITE_2) && rp_camillo_wait(self)) {
+        s_rp_camillo_calls++;
+        return lr;
+    }
     if (RP.on && s_rpb_rand_u32 && (off == RP_BEAST_SITE_SOUL || off == RP_BEAST_SITE_SUCK || off == RP_BEAST_SITE_DOUBLE)) {
         static const char *const names[3] = {"SuckStart", "DoubleShot", "SoulCall"};  // REP+ 0x5936f9 / d5 / b2
         static const u32 sites[3] = {RP_BEAST_SITE_SUCK, RP_BEAST_SITE_DOUBLE, RP_BEAST_SITE_SOUL};
@@ -82,7 +131,13 @@ HIDDEN __attribute__((used)) uintptr_t rpb_anm_play_c(void *anm, const char *nam
         s_rpb_beast_calls++;
         return RP.base + sites[k];
     }
-    s_rpb_anm_play(anm, name, force);
+    if (RP.on && off == RP_BEAST_SITE_SURFACE) rpb_beast_side(self);
+    if (RP.on && force && rpb_travel_anim_kept(anm, name)) {
+        s_rpb_trapdoor_calls++;
+        return lr;
+    }
+    s_rpb_anm_play(anm, rp_vs_play(anm, name, lr), force);
+    rd_goal_icon(anm, off);
     return lr;
 }
 
@@ -109,6 +164,44 @@ HIDDEN __attribute__((used)) bool rpb_hush_c(bool playing, const u8 *hush, float
         return false;  // as 1.7.9b at HP >= 50%: wait for the cooldown
     }
     return playing;
+}
+
+/* Hush summoned by Delirious (510): REP+ marks the boss and its children with entity flag bit 60 (0x5cb3ba) and ai_hush reads it.
+ * The sweep of the room (0x4c0571) leaves boils (298) alone; the attack choice never offers 100 (0x4c1443) and 400 (0x4c19f3), and
+ * offers 13, the gapers, only while the room has none (0x4c1655), but then also after 13, 700, 710 and 720 (0x4c1636). Switch: x27 =
+ * Hush, +0xbf4 its last attack, x29 - 0x4c the number of gapers (297). Lua tells which Hush it is: C.repplus("hush", ptr). */
+#define RP_HUSH_ADD_100_AGAIN 0x19d55cu
+#define RP_HUSH_ADD_100 0x19e958u
+#define RP_HUSH_ADD_13 0x19e98cu
+#define RP_HUSH_ADD_300 0x19e9a4u
+#define RP_HUSH_ADD_400 0x19eaa0u
+#define RP_HUSH_ADD_400_LAST 0x19eabcu
+#define RP_HUSH_SWEEP 0x19a720u
+#define kHush_LastAttack 0xbf4
+static u32 s_rpb_deli_hush_calls;
+static __attribute__((used)) void (*s_rpb_add_outcome)(void *, int, int, bool);
+static __attribute__((used)) bool (*s_rpb_can_instakill)(const void *, void *);
+HIDDEN __attribute__((used)) void rpb_add_outcome_c(void *picker, int outcome, int weight, bool set, uintptr_t lr, const u8 *hush, const u8 *fp) {
+    uintptr_t off = lr - RP.base;
+    bool in_hush = off >= RP_HUSH_ADD_100_AGAIN && off <= RP_HUSH_ADD_400_LAST;
+    if (!in_hush || !RP.on || !hush || hush != s_rpb_deli_hush) {
+        s_rpb_add_outcome(picker, outcome, weight, set);
+        return;
+    }
+    s_rpb_deli_hush_calls++;
+    if (off == RP_HUSH_ADD_100_AGAIN || off == RP_HUSH_ADD_100) return;
+    if ((off == RP_HUSH_ADD_400 || off == RP_HUSH_ADD_400_LAST) && outcome == 400) return;
+    if (off == RP_HUSH_ADD_13 && *(const int *)(fp - 0x4c) != 0) return;
+    s_rpb_add_outcome(picker, outcome, weight, set);
+    if (off == RP_HUSH_ADD_300) {
+        int last = *(const int *)(hush + kHush_LastAttack);
+        if ((last == 13 || last == 700 || last == 710 || last == 720) && *(const int *)(fp - 0x4c) == 0)
+            s_rpb_add_outcome(picker, 13, 100, false);
+    }
+}
+HIDDEN __attribute__((used)) bool rpb_can_instakill_c(const u8 *e, void *by, uintptr_t lr, const u8 *hush) {
+    if (lr - RP.base == RP_HUSH_SWEEP && RP.on && hush && hush == s_rpb_deli_hush && *(const int *)(e + 0x38) == 298) return false;
+    return s_rpb_can_instakill(e, by);
 }
 
 /* IsaacRepentance::Random(max) at Needle's resurface roll: d2 = s8 there; the result goes back to s8 */
@@ -157,6 +250,12 @@ static bool rpb_on_screen(const u8 *e) {
 
 /* IsaacRepentance::Random(max) elsewhere; self = the caller's x19 */
 HIDDEN __attribute__((used)) u32 rpb_rand_u_c(u32 max, uintptr_t lr, const u8 *self) {
+    /* The Lamb's dash speed: 7.5 / 10 / 12 for 0 / 1 / 2, and 3..5 left the register as it was: a dash of any speed, mostly of
+     * none (HW 2026-12-25: 74 of 149). REP+ 1.9.7.22 0x48ad36 takes 12 for all of 2..5 ("incredibly fast dash" of the notes). */
+    if (RP.on && max == 6 && lr == RP.base + 0x169d7cu) {
+        u32 r = s_rpb_rand_u(max);
+        return r > 2 ? 2 : r;
+    }
     if (RP.on && max == 20 && lr == RP.base + RP_CODWORM_SITE) {
         s_rpb_cod_calls++;
         return 0;
@@ -291,6 +390,8 @@ HIDDEN __attribute__((used)) float rpb_fortune_c(void *rng, void *player) {
 void rpb_hk_anm_play(void);
 void rpb_hk_randf(void);
 void rpb_hk_is_playing(void);
+void rpb_hk_add_outcome(void *, int, int, bool) __attribute__((visibility("hidden")));
+bool rpb_hk_can_instakill(const void *, void *) __attribute__((visibility("hidden")));
 void rpb_hk_rand_u(void);
 void rpb_hk_rng_u(void);
 void rpb_hk_rng_f(void);
@@ -298,7 +399,7 @@ static __attribute__((used)) RpRandFFn s_rpb_randf_prev;
 __asm__(".text\n.p2align 2\n"
         ".hidden rpb_hk_anm_play\n.type rpb_hk_anm_play,%function\n"
         "rpb_hk_anm_play:\n"
-        "stp x29, x30, [sp, #-16]!\nmov x29, sp\nmov x3, x30\nbl rpb_anm_play_c\n"
+        "stp x29, x30, [sp, #-16]!\nmov x29, sp\nmov x3, x30\nmov x4, x19\nbl rpb_anm_play_c\n"
         "ldp x29, x30, [sp], #16\nmov x30, x0\nret\n"
         /* Random(): float result in s0 kept across the C call */
         ".hidden rpb_hk_randf\n.type rpb_hk_randf,%function\n"
@@ -316,6 +417,10 @@ __asm__(".text\n.p2align 2\n"
         "and w0, w0, #1\nmov x1, x27\nfmov s0, s9\nbl rpb_hush_c\n"
         "adrp x16, s_rpb_hush_s8\nldr s8, [x16, :lo12:s_rpb_hush_s8]\n"
         "ldp x29, x30, [sp], #16\nret\n"
+        ".hidden rpb_hk_add_outcome\n.type rpb_hk_add_outcome,%function\n"
+        "rpb_hk_add_outcome:\nmov x4, x30\nmov x5, x27\nmov x6, x29\nb rpb_add_outcome_c\n"
+        ".hidden rpb_hk_can_instakill\n.type rpb_hk_can_instakill,%function\n"
+        "rpb_hk_can_instakill:\nmov x2, x30\nmov x3, x27\nb rpb_can_instakill_c\n"
         ".hidden rpb_hk_rand_u\n.type rpb_hk_rand_u,%function\n"
         "rpb_hk_rand_u:\n"
         "adrp x16, s_rpb_delirium_site\nldr x16, [x16, :lo12:s_rpb_delirium_site]\ncmp x16, x30\nb.eq 2f\n"
@@ -354,6 +459,11 @@ static void rp_bosses_install(const ModView *v) {
     if (!s_rpb_randf_prev) plugin_log("[isaac-repplus] Random() GOT slot not found, no Beast suction change");
     s_rpb_is_playing = (RpAnmIsPlayingFn)hook_got(v, "_ZNK15IsaacRepentance4ANM29IsPlayingEPKc", (void *)rpb_hk_is_playing);
     if (!s_rpb_is_playing) plugin_log("[isaac-repplus] ANM2::IsPlaying GOT slot not found, no Hush change");
+    s_rpb_add_outcome = (void (*)(void *, int, int, bool))hook_got(
+        v, "_ZN15IsaacRepentance21WeightedOutcomePicker16AddOutcomeWeightEiib", (void *)rpb_hk_add_outcome);
+    s_rpb_can_instakill = (bool (*)(const void *, void *))hook_got(
+        v, "_ZNK15IsaacRepentance6Entity23CanInstakillOnBossDeathEPS0_", (void *)rpb_hk_can_instakill);
+    if (!s_rpb_add_outcome || !s_rpb_can_instakill) plugin_log("[isaac-repplus] GOT slots not found, Delirious' Hush as in 1.7.9b");
     s_rpb_rand_u = (RpRandUFn)hook_got(v, "_ZN15IsaacRepentance6RandomEj", (void *)rpb_hk_rand_u);
     s_rpb_pc_lo = RP.base + RP_PC_SLOT_PRIZE;
     s_rpb_pc_hi = RP.base + RP_PC_RESTOCK2;
@@ -372,7 +482,8 @@ static void rp_bosses_install(const ModView *v) {
 }
 
 /* C.repplus_ai(): hits of the hooks above since start (Beast, suction, Hush, Needle, Cod Worm, Delirium,
- * off screen, Poker Chip) */
+ * off screen, Poker Chip, ..., kept trapdoor animations, attack weights of Delirious' Hush,
+ * nightmare fades, those with another blend mode left behind) */
 static int core_repplus_ai(lua_State *l) {
     lua_pushinteger(l, s_rpb_beast_calls);
     lua_pushinteger(l, s_rpb_suck_calls);
@@ -386,5 +497,9 @@ static int core_repplus_ai(lua_State *l) {
     lua_pushinteger(l, s_rpb_wof_calls);
     lua_pushinteger(l, s_rp_astral_calls);
     lua_pushinteger(l, s_rp_botd_calls);
-    return 12;
+    lua_pushinteger(l, s_rpb_trapdoor_calls);
+    lua_pushinteger(l, s_rpb_deli_hush_calls);
+    lua_pushinteger(l, s_rp_fades);
+    lua_pushinteger(l, s_rp_fades_other);
+    return 16;
 }

@@ -50,7 +50,8 @@
       -- enemies, pickups, slots: what a room spawns by itself (a mod's effects, tears and familiars come from
       -- its own code, with a parent or spawner it expects; spawned alone they only fail in the mod)
       local t = def.Type
-      if key:find("^%d+%.%d+$") and not seen[def] and (t == 5 or t == 6 or (t >= 10 and t < 1000)) then
+      -- (5.300.x is only the look of a card: its subtype is no card id)
+      if key:find("^%d+%.%d+$") and not seen[def] and not (t == 5 and def.Variant == 300) and (t == 5 or t == 6 or (t >= 10 and t < 1000)) then
         seen[def] = true
         ents[#ents + 1] = def
       end
@@ -170,6 +171,9 @@
 
   Isaac.AddPriorityCallback(internal_mod, ModCallbacks.MC_POST_GAME_STARTED, 100000, function(_, continued)
     if stopped then return end
+    -- autotest off (isaaclua.ini autotest = 0): never touch the run. Before this check a continued run was
+    -- restarted on every debug build, the first run after each launch ("Continue" gave a new run, HW 1.0.7)
+    if C.autotest() <= 0 then stopped = true return end
     -- the menu's A presses take "Continue" when a run is saved: the autotest wants a new one
     if continued then  -- Game::StartFromSavedState (main.c)
       log("continued run: restart", true)

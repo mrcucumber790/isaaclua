@@ -9,6 +9,9 @@
 
 #include "isaaclua.h"
 #include "lauxlib.h"
+#include "lobject.h"
+#include "lstate.h"
+#include "ltable.h"
 #include "lua.h"
 
 #define SPRITE_MT "isaaclua.Sprite"
@@ -91,7 +94,16 @@ static u8 *anm(SpriteUD *s) {
     return raw_of(s);
 }
 
-static SpriteUD *check_sprite(lua_State *L, int idx) { return (SpriteUD *)luaL_checkudata(L, idx, SPRITE_MT); }
+/* the sprites' metatable, and every name they have: a method's C function or the number of a field. A map draws hundreds of
+ * sprites a frame, and looking the names up one by one with strcmp was the loader's largest single cost there. */
+static Table *s_sprite_mt, *s_names;
+static char s_names_keep;  // its place in the registry
+enum { F_COLOR = 1, F_SCALE, F_ROTATION, F_OFFSET, F_SPEED, F_FLIPX, F_FLIPY };
+static SpriteUD *check_sprite(lua_State *L, int idx) {  // idx: an argument
+    const TValue *o = L->ci->func + idx;
+    if (o < L->top && ttisfulluserdata(o) && uvalue(o)->metatable == s_sprite_mt) return (SpriteUD *)getudatamem(uvalue(o));
+    return (SpriteUD *)luaL_checkudata(L, idx, SPRITE_MT);
+}
 
 static SpriteUD *new_sprite(lua_State *L) {
     SpriteUD *s = (SpriteUD *)lua_newuserdata(L, sizeof(SpriteUD));
@@ -103,10 +115,32 @@ static SpriteUD *new_sprite(lua_State *L) {
     return s;
 }
 
+/* Entity:GetSprite(): one Sprite object per entity, as on PC (the entity's own sprite). Mods call it several times
+ * a frame per entity and each new object was ~3 KB to clear and collect. A weak table keeps them by entity
+ * pointer; a slot reused by an entity of another type gets a new one (everything else reads the engine's ANM2). */
+static int s_ent_sprites_ref = LUA_NOREF;
 void sprite_push_entity(lua_State *L, u8 *e) {
+    s32 type = ENT_I32(e, kEnt_Type);
+    if (s_ent_sprites_ref == LUA_NOREF) {
+        lua_newtable(L);
+        lua_createtable(L, 0, 1);
+        lua_pushliteral(L, "v");
+        lua_setfield(L, -2, "__mode");
+        lua_setmetatable(L, -2);
+        s_ent_sprites_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    }
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s_ent_sprites_ref);
+    if (lua_rawgetp(L, -1, e) == LUA_TUSERDATA && ((SpriteUD *)lua_touserdata(L, -1))->ent_type == type) {
+        lua_remove(L, -2);
+        return;
+    }
+    lua_pop(L, 1);
     SpriteUD *s = new_sprite(L);
     s->ent = e;
-    s->ent_type = ENT_I32(e, kEnt_Type);
+    s->ent_type = type;
+    lua_pushvalue(L, -1);
+    lua_rawsetp(L, -3, e);
+    lua_remove(L, -2);
 }
 
 static int l_grid_sprite(lua_State *L) {  // registry isaaclua.grid_sprite(GridEntity*): GridEntity:GetSprite
@@ -128,8 +162,10 @@ static void copy_str(char *d, const char *s, size_t cap) {
     d[cap - 1] = 0;
 }
 
+bool vector_read(lua_State *L, int idx, float *x, float *y);  // vector.c
 static Vector2 opt_vector(lua_State *L, int idx) {
     Vector2 v = {0, 0};
+    if (vector_read(L, idx, &v.x, &v.y)) return v;
     if (lua_istable(L, idx)) {
         lua_getfield(L, idx, "X");
         lua_getfield(L, idx, "Y");
@@ -318,7 +354,7 @@ static int s_get_overlay_frame(lua_State *L) {  // GetOverlayFrame() -> frame of
 static int s_anm_str_bool(lua_State *L, const char *mangled) {  // bool ANM2::X(const char *) const
     u8 *a = anm(check_sprite(L, 1));
     bool (*f)(const void *, const char *) = (bool (*)(const void *, const char *))api_sym(mangled);
-    lua_pushboolean(L, a && f && f(a, luaL_optstring(L, 2, "")));
+    lua_pushboolean(L, a && f && f(a, lua_toboolean(L, 2) ? luaL_checkstring(L, 2) : ""));
     return 1;
 }
 static int s_is_overlay_finished(lua_State *L) {
@@ -337,7 +373,15 @@ static int s_set_overlay_animation(lua_State *L) {  // SetOverlayAnimation(anim,
 static int s_play_random(lua_State *L) {  // PlayRandom(seed)
     u8 *a = anm(check_sprite(L, 1));
     void (*f)(void *, u32) = (void (*)(void *, u32))api_sym("_ZN15IsaacRepentance4ANM210PlayRandomEj");
-    if (a && f) f(a, (u32)luaL_optinteger(L, 2, 1));
+    u32 seed;
+    if (lua_toboolean(L, 2)) {
+        seed = (u32)luaL_checkinteger(L, 2);
+    } else {  // `seed or Random()`
+        lua_getglobal(L, "Random");
+        lua_call(L, 0, 1);
+        seed = (u32)lua_tointeger(L, -1);
+    }
+    if (a && f) f(a, seed);
     return 0;
 }
 static int s_anm_void(lua_State *L, const char *mangled) {
@@ -449,7 +493,7 @@ static int s_get_frame(lua_State *L) {
 static int anim_query(lua_State *L, bool (*fn)(const void *, const char *)) {
     SpriteUD *s = check_sprite(L, 1);
     u8 *a = (s->ent || s->live) ? anm(s) : NULL;
-    lua_pushboolean(L, a && fn && fn(a, luaL_optstring(L, 2, "")));
+    lua_pushboolean(L, a && fn && fn(a, lua_toboolean(L, 2) ? luaL_checkstring(L, 2) : ""));
     return 1;
 }
 static int s_is_finished(lua_State *L) { return anim_query(L, G.anm_is_finished); }
@@ -485,8 +529,8 @@ static int s_get_texel(lua_State *L) {
     if (!looked) looked = true, fn = (Texel (*)(const void *, Vector2, Vector2, float, int))api_sym(
                                         "_ZNK15IsaacRepentance4ANM28GetTexelEN4KAGE4Math7Vector2ES3_fi");
     Vector2 sample = opt_vector(L, 2), at = opt_vector(L, 3);
-    float threshold = (float)luaL_optnumber(L, 4, 0);
-    int layer = (int)luaL_optinteger(L, 5, -1);
+    float threshold = lua_toboolean(L, 4) ? (float)luaL_checknumber(L, 4) : 0.01f;  // as PC's main.lua
+    int layer = lua_toboolean(L, 5) ? (int)luaL_checkinteger(L, 5) : -1;
     u8 *a = (s->ent || s->live || g_engine_ready) ? anm(s) : NULL;
     Texel t = {0, 0, 0, 0, 0};
     if (a && fn) {
@@ -574,7 +618,9 @@ static const luaL_Reg kSpriteMethods[] = {
 
 /* ------------------------------------------------------------ fields */
 
+bool color_push(lua_State *L, const float *c), color_read(lua_State *L, int idx, float *c);  // vector.c
 static void push_color(lua_State *L, const float *c) {  // Color(R, G, B, A, RO, GO, BO) from the prelude
+    if (color_push(L, c)) return;
     lua_getglobal(L, "Color");
     for (int i = 0; i < 7; i++) lua_pushnumber(L, c[i]);
     lua_call(L, 7, 1);
@@ -582,6 +628,7 @@ static void push_color(lua_State *L, const float *c) {  // Color(R, G, B, A, RO,
 
 static void read_color(lua_State *L, int idx, float *c) {
     static const char *const k[7] = {"R", "G", "B", "A", "RO", "GO", "BO"};
+    if (color_read(L, idx, c)) return;
     luaL_checktype(L, idx, LUA_TTABLE);
     for (int i = 0; i < 7; i++) {
         lua_getfield(L, idx, k[i]);
@@ -590,17 +637,21 @@ static void read_color(lua_State *L, int idx, float *c) {
     }
 }
 
+static const TValue *name_find(const TValue *key) {
+    return ttisshrstring(key) ? luaH_getshortstr(s_names, tsvalue(key)) : luaO_nilobject;
+}
 static int sprite_index(lua_State *L) {
     SpriteUD *s = check_sprite(L, 1);
     const char *k = luaL_checkstring(L, 2);
-    for (const luaL_Reg *m = kSpriteMethods; m->name; m++)
-        if (strcmp(k, m->name) == 0) {
-            lua_pushcfunction(L, m->func);
-            return 1;
-        }
-    if (strcmp(k, "Color") == 0) {
+    const TValue *n = name_find(L->ci->func + 2);
+    if (ttislcf(n)) {
+        lua_pushcfunction(L, fvalue(n));
+        return 1;
+    }
+    u8 *a = ttisinteger(n) && s->ent ? anm(s) : NULL;
+    switch (ttisinteger(n) ? ivalue(n) : 0) {
+    case F_COLOR: {
         float c[7];
-        u8 *a = s->ent ? anm(s) : NULL;
         if (a) {
             const float *m = (const float *)(a + kAnm_ColorMod);
             c[0] = m[0], c[1] = m[1], c[2] = m[2], c[3] = m[3], c[4] = m[8], c[5] = m[9], c[6] = m[10];
@@ -608,39 +659,39 @@ static int sprite_index(lua_State *L) {
             memcpy(c, s->color, sizeof c);
         }
         push_color(L, c);
-    } else if (strcmp(k, "Scale") == 0) {
-        u8 *a = s->ent ? anm(s) : NULL;
-        Vector2 v = a ? *(Vector2 *)(a + kAnm_Scale) : s->scale;
-        lua_getglobal(L, "Vector");
-        lua_pushnumber(L, v.x);
-        lua_pushnumber(L, v.y);
-        lua_call(L, 2, 1);
-    } else if (strcmp(k, "Rotation") == 0) {
-        u8 *a = s->ent ? anm(s) : NULL;
-        lua_pushnumber(L, a ? *(float *)(a + kAnm_Rotation) : s->rotation);
-    } else if (strcmp(k, "Offset") == 0) {
-        u8 *a = s->ent ? anm(s) : NULL;
-        api_push_vector(L, a ? *(Vector2 *)(a + kAnm_Offset) : s->offset);
-    } else if (strcmp(k, "PlaybackSpeed") == 0) {
-        u8 *a = s->ent ? anm(s) : NULL;
-        lua_pushnumber(L, a ? *(float *)(a + kAnm_Speed) : s->speed);
-    } else if (strcmp(k, "FlipX") == 0 || strcmp(k, "FlipY") == 0) {
-        bool y = k[4] == 'Y';
-        u8 *a = s->ent ? anm(s) : NULL;
-        lua_pushboolean(L, a ? a[kAnm_FlipX + y] != 0 : (y ? s->flip_y : s->flip_x));
-    } else {
+        break;
+    }
+    case F_SCALE: api_push_vector(L, a ? *(Vector2 *)(a + kAnm_Scale) : s->scale); break;
+    case F_ROTATION: lua_pushnumber(L, a ? *(float *)(a + kAnm_Rotation) : s->rotation); break;
+    case F_OFFSET: api_push_vector(L, a ? *(Vector2 *)(a + kAnm_Offset) : s->offset); break;
+    case F_SPEED: lua_pushnumber(L, a ? *(float *)(a + kAnm_Speed) : s->speed); break;
+    case F_FLIPX: lua_pushboolean(L, a ? a[kAnm_FlipX] != 0 : s->flip_x); break;
+    case F_FLIPY: lua_pushboolean(L, a ? a[kAnm_FlipX + 1] != 0 : s->flip_y); break;
+    default: {
         char what[64];
         snprintf(what, sizeof what, "Sprite.%s", k);
         api_report_missing(L, what);
         lua_pushnil(L);
     }
+    }
     return 1;
+}
+/* isaaclua_fast_index (api.c): a method read by Lua code, without the call of __index */
+bool sprite_fast_index(lua_State *L, const TValue *o, const TValue *key, const TValue *tm, StkId val) {
+    (void)L;
+    if (uvalue(o)->metatable != s_sprite_mt || !ttislcf(tm) || fvalue(tm) != sprite_index) return false;
+    const TValue *n = name_find(key);
+    if (!ttislcf(n)) return false;
+    setobj2s(L, val, n);
+    return true;
 }
 
 static int sprite_newindex(lua_State *L) {
     SpriteUD *s = check_sprite(L, 1);
     const char *k = luaL_checkstring(L, 2);
-    if (strcmp(k, "Color") == 0) {
+    const TValue *n = name_find(L->ci->func + 2);
+    switch (ttisinteger(n) ? ivalue(n) : 0) {
+    case F_COLOR: {
         float c[7];
         read_color(L, 3, c);
         u8 *a = s->ent ? anm(s) : NULL;
@@ -650,35 +701,46 @@ static int sprite_newindex(lua_State *L) {
         } else if (!s->ent) {
             memcpy(s->color, c, sizeof c);
         }
-    } else if (strcmp(k, "Scale") == 0) {
+        break;
+    }
+    case F_SCALE: {
         Vector2 v = opt_vector(L, 3);
         u8 *a = s->ent ? anm(s) : NULL;
         if (a) *(Vector2 *)(a + kAnm_Scale) = v;
         else if (!s->ent) s->scale = v;
-    } else if (s->ent && strcmp(k, "Offset") == 0) {  // an entity sprite: the engine's own fields
-        u8 *a = anm(s);
+        break;
+    }
+    case F_OFFSET: {  // an entity sprite: the engine's own fields, here and below
+        u8 *a = s->ent ? anm(s) : NULL;
         if (a) *(Vector2 *)(a + kAnm_Offset) = opt_vector(L, 3);
-    } else if (s->ent && strcmp(k, "PlaybackSpeed") == 0) {
-        u8 *a = anm(s);
+        else if (!s->ent) s->offset = opt_vector(L, 3);
+        break;
+    }
+    case F_SPEED: {
+        u8 *a = s->ent ? anm(s) : NULL;
         if (a) *(float *)(a + kAnm_Speed) = (float)luaL_checknumber(L, 3);
-    } else if (s->ent && strcmp(k, "Rotation") == 0) {
-        u8 *a = anm(s);
+        else if (!s->ent) s->speed = (float)luaL_checknumber(L, 3);
+        break;
+    }
+    case F_ROTATION: {
+        u8 *a = s->ent ? anm(s) : NULL;
         if (a) *(float *)(a + kAnm_Rotation) = (float)luaL_checknumber(L, 3);
-    } else if (strcmp(k, "Offset") == 0) {
-        s->offset = opt_vector(L, 3);
-    } else if (strcmp(k, "PlaybackSpeed") == 0) {
-        s->speed = (float)luaL_checknumber(L, 3);
-    } else if (strcmp(k, "Rotation") == 0) {
-        s->rotation = (float)luaL_checknumber(L, 3);
-    } else if (strcmp(k, "FlipX") == 0 || strcmp(k, "FlipY") == 0) {
-        bool y = k[4] == 'Y', v = lua_toboolean(L, 3);
+        else if (!s->ent) s->rotation = (float)luaL_checknumber(L, 3);
+        break;
+    }
+    case F_FLIPX:
+    case F_FLIPY: {
+        bool y = ivalue(n) == F_FLIPY, v = lua_toboolean(L, 3);
         u8 *a = s->ent ? anm(s) : NULL;
         if (a) a[kAnm_FlipX + y] = v;
         else if (!s->ent) *(y ? &s->flip_y : &s->flip_x) = v;
-    } else {
+        break;
+    }
+    default: {
         char what[64];
         snprintf(what, sizeof what, "Sprite.%s (write)", k);
         api_report_missing(L, what);
+    }
     }
     return 0;
 }
@@ -747,7 +809,14 @@ void sprite_open(lua_State *L) {
     static const luaL_Reg mt[] = {
         {"__index", sprite_index}, {"__newindex", sprite_newindex}, {"__gc", sprite_gc}, {NULL, NULL}};
     luaL_setfuncs(L, mt, 0);
+    s_sprite_mt = (Table *)lua_topointer(L, -1);
     lua_pop(L, 1);
+    lua_newtable(L);
+    static const char *const fields[] = {"Color", "Scale", "Rotation", "Offset", "PlaybackSpeed", "FlipX", "FlipY"};  // F_...
+    for (int i = 0; i < 7; i++) lua_pushinteger(L, i + 1), lua_setfield(L, -2, fields[i]);
+    luaL_setfuncs(L, kSpriteMethods, 0);
+    s_names = (Table *)lua_topointer(L, -1);
+    lua_rawsetp(L, LUA_REGISTRYINDEX, &s_names_keep);
     lua_pushcfunction(L, l_sprite_new);
     lua_setglobal(L, "Sprite");
     lua_pushcfunction(L, l_grid_sprite);

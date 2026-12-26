@@ -10,6 +10,7 @@
  * first game update, when isaacqol has certainly installed its own hook, and chains to it. */
 #include <stdarg.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <time.h>
 
@@ -36,12 +37,14 @@ extern char __module_start[];
 void plugin_log(const char *s) { qol_svcOutputDebugString(s, strlen(s)); }
 
 /* Lua's print() and lauxlib's error output (luaconf.h) */
+static void console_note(const char *text, int kind);
 void isaaclua_write(const char *s, size_t l) {
     static char line[160];
     static size_t n = 0;
     for (size_t i = 0; i < l; i++) {
         if (s[i] == '\n' || n == sizeof line - 1) {
             line[n] = 0;
+            console_note(line, OVERLAY_INFO);
             overlay_add(line, OVERLAY_INFO);
             n = 0;
             if (s[i] == '\n') continue;
@@ -143,10 +146,14 @@ static bool probed_variant(const char *path) {
     return false;
 }
 #endif
-bool isaaclua_save_flush(bool force);  // native.c
-static void log_flush(void) {  // once per rendered frame; errors.log is written at most every 20 s (a commit costs
-    static s64 last;           // about 0.1 s on the console: more often, it showed as a stutter)
+void isaaclua_save_flush(bool force);  // native.c
+bool isaaclua_save_later(const char *file, const char *data, size_t len);
+void isaaclua_save_hooks(void *(*hook)(const char *name, void *fn, void *real));
+static void log_hitch(void);  // below
+static void log_flush(void) {  // once per rendered frame; errors.log is written at most every 20 s
+    static s64 last;
     isaaclua_save_flush(false);
+    log_hitch();
 #ifdef ISAACLUA_DEBUG
     const char *miss;
     extern const char *modfs_take_missing(void);
@@ -163,13 +170,39 @@ static void log_flush(void) {  // once per rendered frame; errors.log is written
     if (!last) last = now - 17000;  // the first errors (loading the mods) are written within 3 s
     if (!s_log_dirty || now - last < 20000 || !nnfs_IsMounted("sdmc")) return;
     last = now;
-    s_log_dirty = !isaaclua_save_store("errors.log", s_log, s_log_n);
+    s_log_dirty = !isaaclua_save_later("errors.log", s_log, s_log_n);
 }
 
 static int s_errors;  // errors shown so far (host test, autotest)
 int overlay_errors(void) { return s_errors; }
+/* What went wrong since the console last asked (console.lua shows it in red, as PC's console does): the first line of
+ * each message; one that repeats is kept once. */
+#define CON_MSGS 16
+static struct { char text[200]; int kind; } s_con_msg[CON_MSGS];
+static u32 s_con_in, s_con_out;
+static void console_note(const char *text, int kind) {
+    char line[200];
+    size_t n = strcspn(text, "\n");
+    if (n >= sizeof line) n = sizeof line - 1;
+    memcpy(line, text, n);
+    line[n] = 0;
+    if (s_con_in && strcmp(s_con_msg[(s_con_in - 1) % CON_MSGS].text, line) == 0) return;
+    memcpy(s_con_msg[s_con_in % CON_MSGS].text, line, n + 1);
+    s_con_msg[s_con_in % CON_MSGS].kind = kind;
+    s_con_in++;
+}
+static int core_con_message(lua_State *L) {  // core.con_message() -> text, kind (0 print, 1 warning, 2 error), or nothing
+    if (s_con_in == s_con_out) return 0;
+    if (s_con_in - s_con_out > CON_MSGS) s_con_out = s_con_in - CON_MSGS;
+    int i = s_con_out++ % CON_MSGS;
+    lua_pushstring(L, s_con_msg[i].text);
+    lua_pushinteger(L, s_con_msg[i].kind == OVERLAY_ERROR ? 2 : s_con_msg[i].kind == OVERLAY_WARN ? 1 : 0);
+    return 2;
+}
+
 void overlay_add(const char *text, int kind) {
     char tagged[1024];
+    if (kind != OVERLAY_INFO) console_note(text, kind);  // what mods only write to the log stays out of the console
     if (kind == OVERLAY_ERROR) s_errors++;
     if (kind != OVERLAY_INFO) log_add(text, kind);
     snprintf(tagged, sizeof tagged, "[isaaclua] %s", text);
@@ -190,6 +223,7 @@ static char s_perf_line[200];
 const char *perf_line(void) { return s_perf_line; }
 static void overlay_draw(void) {
     log_flush();
+    if (kb_console_open()) return;  // the console shows the same lines
     u8 *mgr = manager_ptr();
     if (!mgr || !G.draw_utf8 || !G.color_ctor) return;
     if (s_perf_line[0]) {
@@ -228,13 +262,26 @@ typedef struct {
 } ModView;
 
 static int core_repplus(lua_State *l);
+static int core_repplus_freeze(lua_State *l);
+static int core_repplus_end(lua_State *l);
+static int core_repplus_daily(lua_State *l);  // repplus_daily.inc
+static int core_repplus_doors(lua_State *l);
+static int core_repplus_quest(lua_State *l);
+static bool rp_frozen(void);
 static int core_repplus_ai(lua_State *l);  // repplus_bosses.inc
 static u32 rpb_spawn_var(u32 type, u32 var);  // repplus_bosses.inc
 static int core_rp_proc_item(lua_State *l);
 static int core_rp_je(lua_State *l);
 static int rp_je_action(int trig, void *im, u32 action, u32 ctrl, u32 *pp);
+static bool rp_camo_pressed(bool pressed, u32 action, uintptr_t lr);
 static void repplus_install(const ModView *v, const struct nnro_Module *m);
 static void daily_install(const ModView *v);
+static void rp_daily_install(const ModView *v);
+static void rp_days_install(const ModView *v);  // repplus_days.inc
+static int core_repplus_day(lua_State *l);
+static void day_stats(uintptr_t lr, const u8 *fp);
+static void day_seed_effects(u8 *dc, int special);
+static bool rd_no_chest(uintptr_t lr);  // repplus_daily.inc
 static bool mod_open(ModView *v, uintptr_t b) {
     memset(v, 0, sizeof *v);
     v->base = b;
@@ -281,10 +328,15 @@ static bool writable(const void *p) {
 /* Is [p, p+n) mapped (and writable when asked)? core.peek/poke use it so a stale or garbage pointer in Lua
  * becomes a Lua error with a traceback instead of a crash (HW 0.99.44: i32 read of 0x5db7ec9820 in
  * POST_PLAYER_INIT on continue). Recent regions are cached: peek is hot, the syscall is not cheap. */
+#ifdef __x86_64__
+#define HOST_LOW 0x100000000  /* the host test's own data is far above */
+#else
+#define HOST_LOW 0x100000  /* tools/test_arm.sh: a static binary, low addresses */
+#endif
 bool isaaclua_mem_ok(const void *p, size_t n, bool write) {
 #ifdef ISAACLUA_HOST_TEST
-    (void)p, (void)n, (void)write;
-    return true;
+    (void)n, (void)write;
+    return (uintptr_t)p >= HOST_LOW && (uintptr_t)p < (1ull << 48);  // user space: a garbage pointer is not
 #else
     static struct { uintptr_t lo, hi; u32 perm; } cache[8];
     static unsigned next;
@@ -338,7 +390,8 @@ static void *hook_got(const ModView *v, const char *name, void *hook) { return h
 /* ------------------------------------------------------------ Lua state and dispatch */
 
 static lua_State *L;
-static int s_run_ref = LUA_NOREF, s_loadmod_ref = LUA_NOREF, s_perf_ref = LUA_NOREF, s_modoff_ref = LUA_NOREF, s_enablemod_ref = LUA_NOREF;
+static int s_phase_ref = LUA_NOREF, s_cbs_ref = LUA_NOREF, s_run_ref = LUA_NOREF, s_loadmod_ref = LUA_NOREF, s_perf_ref = LUA_NOREF, s_modoff_ref = LUA_NOREF, s_enablemod_ref = LUA_NOREF;
+int core_callbacks_changed(lua_State *l);  // env_guard (below): the callback lists changed
 
 /* isaaclua.ini perf = 1: Lua time per game update and per mod, game updates and renders per second */
 extern bool g_perf;
@@ -348,9 +401,78 @@ static int s_perf_updates, s_perf_renders;
 static void perf_begin(void) {
     if (g_perf && s_perf_depth++ == 0) s_perf_t0 = nnosGetSystemTick();
 }
-static void perf_end(void) {
-    if (g_perf && --s_perf_depth == 0) s_perf_frame_lua += nnosGetSystemTick() - s_perf_t0;
+#ifdef ISAACLUA_DEBUG
+/* What a long frame was made of: core.hitch(ms) keeps the last frames longer than that, core.hitch() gives them as text.
+ * Lua's share needs core.perf(true). */
+enum { HI_LUA, HI_IMAGE, HI_CHANGE, HI_LEVEL, HI_ROOM, HI_COUNT };  // Lua in all, images, Level::ChangeRoom, the two callbacks
+typedef struct { s64 at, len, part[HI_COUNT]; int images, kb; char image[72]; } Hitch;
+static Hitch s_hitch[64], s_hitch_now;
+static unsigned s_hitch_n;
+static s64 s_hitch_min, s_hitch_last;
+static int s_hitch_kb;
+static s64 hitch_clock(void) { return s_hitch_min ? nnosGetSystemTick() : 0; }
+static void hitch_add(int part, s64 since) {
+    if (s_hitch_min && since) s_hitch_now.part[part] += nnosGetSystemTick() - since;
 }
+static void hitch_frame(void) {  // once per rendered frame
+    if (!s_hitch_min) return;
+    s64 now = nnosGetSystemTick();
+    int kb = L ? lua_gc(L, LUA_GCCOUNT, 0) : 0;
+    if (s_hitch_last && now - s_hitch_last >= s_hitch_min) {
+        s_hitch_now.at = now, s_hitch_now.len = now - s_hitch_last, s_hitch_now.kb = kb - s_hitch_kb;
+        s_hitch[s_hitch_n++ % 64] = s_hitch_now;
+    }
+    memset(&s_hitch_now, 0, sizeof s_hitch_now);
+    s_hitch_last = now, s_hitch_kb = kb;
+}
+static int c_keep_images(lua_State *l);
+static int c_hitch(lua_State *l) {
+    double ms = (double)nnosGetSystemTickFrequency() / 1000;
+    if (lua_gettop(l) >= 1) {
+        s_hitch_min = (s64)(luaL_checknumber(l, 1) * ms), s_hitch_n = 0, s_hitch_last = 0;
+        memset(&s_hitch_now, 0, sizeof s_hitch_now);
+        return 0;
+    }
+    luaL_Buffer b;
+    luaL_buffinit(l, &b);
+    for (unsigned i = s_hitch_n > 64 ? s_hitch_n - 64 : 0; i < s_hitch_n; i++) {
+        const Hitch *h = &s_hitch[i % 64];
+        char line[256];
+        snprintf(line, sizeof line, "%.1fs: %.1f ms = lua %.1f (new level %.1f, new room %.1f), change room %.1f, %d images %.1f%s%s, lua %+d KB\n",
+                 (double)h->at / ms / 1000, (double)h->len / ms, (double)h->part[HI_LUA] / ms, (double)h->part[HI_LEVEL] / ms,
+                 (double)h->part[HI_ROOM] / ms, (double)h->part[HI_CHANGE] / ms, h->images, (double)h->part[HI_IMAGE] / ms,
+                 h->images ? " longest " : "", h->image, h->kb);
+        luaL_addstring(&b, line);
+    }
+    luaL_pushresult(&b);
+    return 1;
+}
+static s64 s_hitch_image_t0, s_hitch_image_max;
+static void hitch_image_begin(void) { s_hitch_image_t0 = hitch_clock(); }
+static void hitch_image_end(const char *path) {
+    if (!s_hitch_image_t0 || !s_hitch_min) return;
+    s64 t = nnosGetSystemTick() - s_hitch_image_t0;
+    s_hitch_image_t0 = 0;
+    if (!s_hitch_now.images++) s_hitch_image_max = 0;
+    s_hitch_now.part[HI_IMAGE] += t;
+    if (t <= s_hitch_image_max || !path) return;
+    s_hitch_image_max = t;
+    size_t n = strlen(path);
+    snprintf(s_hitch_now.image, sizeof s_hitch_now.image, "%s", n >= sizeof s_hitch_now.image ? path + n - sizeof s_hitch_now.image + 1 : path);
+}
+#else
+#define hitch_clock() 0
+#define hitch_add(part, since) ((void)(since))
+#define hitch_frame() ((void)0)
+#define hitch_image_begin() ((void)0)
+#define hitch_image_end(path) ((void)0)
+#endif
+static void perf_end(void) {
+    if (!g_perf || --s_perf_depth) return;
+    s_perf_frame_lua += nnosGetSystemTick() - s_perf_t0;
+    hitch_add(HI_LUA, s_perf_t0);
+}
+static void log_hitch(void) { hitch_frame(); }
 static bool s_cb_used[80];
 /* which keys (entity type, variant...) a callback id has callbacks for, from prelude.lua (core.callback_keys):
  * an entity callback with no callback for this entity's key is not run at all (each Run is a pcall, an entity
@@ -789,6 +911,29 @@ void autotest_next(const char *result) {  // the batch played its time: note it,
 }
 #endif
 
+/* KAGE::Input::DeviceNX::UpdateRumble sends every controller its vibration on every frame, almost always "still": a call to
+ * another process each time, 0.3 ms of a frame (HW 2026-12-24). Once a controller has been told so a few times, only
+ * every 60th "still" goes out. Vibration itself goes out as before.
+ * no_pads (tests: Egor holds or hears the controllers): every vibration goes out with no strength, the player's own setting stays. */
+static bool s_no_pads;
+typedef void (*SendVibrationFn)(const void *handle, const void *value);
+void nnhid_SendVibrationValue(const void *, const void *)
+    __asm__("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE");
+static SendVibrationFn s_send_vibration;
+static void hk_send_vibration(const void *handle, const void *value) {
+    static const float kStill[4] = {0.0f, 160.0f, 0.0f, 320.0f};  // amplitude and frequency, low and high band
+    static struct { u32 handle, still; } seen[16];
+    const float *v = s_no_pads ? kStill : value;
+    u32 h = *(const u32 *)handle;
+    for (int i = 0; i < 16; i++) {
+        if (seen[i].handle && seen[i].handle != h) continue;
+        seen[i].handle = h;
+        if (v[0] != 0.0f || v[2] != 0.0f) seen[i].still = 0;
+        else if (++seen[i].still > 10 && seen[i].still % 60) return;
+        break;
+    }
+    s_send_vibration(handle, v);
+}
 #ifdef ISAACLUA_DEBUG
 /* remote control (src/remote.lua): the mods on the card and their switches, and a relaunch to apply them */
 static int c_remote_mods(lua_State *l) {  // core.remote_mods() -> {{name =, on =}, ...}
@@ -852,11 +997,71 @@ static int c_remote_log(lua_State *l) {  // core.remote_log(): errors.log as it 
     lua_pushlstring(l, s_log, s_log_n);
     return 1;
 }
+/* core.no_pads(true): the game does not notice that a controller went away (else, with the real one asleep, it stops a remote
+   test with the console's controller window, which only a real button closes). Off until asked for. */
+static bool (*s_pad_lost)(void *, unsigned, unsigned);
+static bool hk_pad_lost(void *pause, unsigned pad, unsigned player) { return s_no_pads ? false : s_pad_lost(pause, pad, player); }
+static int c_no_pads(lua_State *l) {
+    s_no_pads = lua_toboolean(l, 1);
+    lua_pushboolean(l, s_pad_lost != NULL);
+    return 1;
+}
+
+/* core.gamefile(path [, true]): a file as the game opens it ("gfx/x.pcx": its archives, mount points and the mods' files). A string,
+ * or with true for a .pcx: width, height and two 32-bit sums (alpha; the opaque pixels), so that a picture can be compared
+ * with a PNG without sending it (tools/repplus/arthash.py has the same sums). nil: no such file. */
+typedef struct { void **vt; } KStream;
+static int c_gamefile(lua_State *l) {
+    typedef KStream *(*OpenFn)(void *, const char *);
+    OpenFn open = (OpenFn)api_sym("_ZN4KAGE7Filesys11FileManager8OpenReadEPKc");
+    void **mgr = (void **)api_sym("_ZN4KAGE7Filesys13g_FileManagerE");
+    if (!open || !mgr) return luaL_error(l, "no FileManager");
+    /* ImagePcx::Load 0x4d40a8 passes the address of g_FileManager itself: it is the object, not a pointer */
+    KStream *f = open(mgr, luaL_checkstring(l, 1));
+    if (!f) return 0;
+    size_t n = ((u32 (*)(KStream *))f->vt[2])(f);
+    u8 *d = malloc(n ? n : 1);
+    if (d) ((int (*)(KStream *, void *, int, int))f->vt[6])(f, d, 1, (int)n);
+    ((void (*)(KStream *))f->vt[1])(f);
+    if (!d) return luaL_error(l, "no memory for %d bytes", (int)n);
+    if (!lua_toboolean(l, 2) || n < 128 || d[0] != 10 || d[3] != 8 || d[65] != 4) {
+        lua_pushlstring(l, (char *)d, n);
+        free(d);
+        return 1;
+    }
+    u32 w = (d[8] | d[9] << 8) - (d[4] | d[5] << 8) + 1, h = (d[10] | d[11] << 8) - (d[6] | d[7] << 8) + 1, bpl = d[66] | d[67] << 8;
+    u8 *row = malloc(bpl * 4 + 64);
+    u32 sa = 2166136261u, so = 2166136261u;
+    size_t at = 128;
+    for (u32 y = 0; row && y < h; y++) {
+        for (u32 x = 0; x < bpl * 4;) {
+            u8 v = at < n ? d[at++] : 0, c = 1;
+            if (v >= 0xc0) c = v & 63, v = at < n ? d[at++] : 0;
+            while (c-- && x < bpl * 4) row[x++] = v;
+        }
+        for (u32 x = 0; x < w; x++) {
+            u8 a = row[bpl * 3 + x];
+            sa = (sa ^ a) * 16777619u;
+            if (a == 255) so = (((so ^ row[x]) * 16777619u ^ row[bpl + x]) * 16777619u ^ row[bpl * 2 + x]) * 16777619u;
+        }
+    }
+    free(row), free(d);
+    lua_pushinteger(l, w), lua_pushinteger(l, h), lua_pushinteger(l, sa), lua_pushinteger(l, so);
+    return 4;
+}
 int remote_shot(lua_State *L), remote_fs(lua_State *L), remote_rm(lua_State *L), remote_sd(lua_State *L),
     remote_put(lua_State *L), remote_get(lua_State *L), remote_mv(lua_State *L);  // remote.c
+void prof_open(lua_State *l);  // prof.c
 static void remote_open(lua_State *l) {
+#ifndef ISAACLUA_HOST_TEST
+    prof_open(l);
+#endif
     lua_pushcfunction(l, c_remote_log);
     lua_setfield(l, -2, "remote_log");
+    lua_pushcfunction(l, c_no_pads);
+    lua_setfield(l, -2, "no_pads");
+    lua_pushcfunction(l, c_gamefile);
+    lua_setfield(l, -2, "gamefile");
     lua_pushcfunction(l, c_remote_mods);
     lua_setfield(l, -2, "remote_mods");
     lua_pushcfunction(l, c_remote_set_off);
@@ -885,7 +1090,10 @@ static void remote_open(lua_State *l) {
 static bool s_defer_lua;  // the mods' Lua waits for the game's own mod content (hk_manager_load_configs)
 static bool s_defer_fs;   // their resources too (debug: the autotest's batch is known only then)
 /* fs: register the mods' resources; lua: run their main.lua */
+static void heap_note(int i);
 static int load_mods(bool fs, bool lua) {
+    static s64 s_ticks[2];  // reading the mods' folders, running their Lua: debug.getregistry()["isaaclua.load_ms"] = "a b"
+    s64 t0 = nnosGetSystemTick();
     nnfs_DirectoryHandle d;
     if (nnfs_OpenDirectory(&d, "rom:/mods", NNFS_DIR_DIRECTORIES) != 0) return -1;
     enum { kMax = 512 };
@@ -935,7 +1143,9 @@ static int load_mods(bool fs, bool lua) {
         if (!on[i]) continue;
         char dir[800];
         snprintf(dir, sizeof dir, "rom:/mods/%s/", ents[i].name);
+        s64 t1 = nnosGetSystemTick();
         if (fs) modfs_add_mod(dir);  // resources/ is used even if the mod's Lua fails, as on PC
+        s_ticks[0] += nnosGetSystemTick() - t1;
         if (!lua) continue;
         lua_rawgeti(L, LUA_REGISTRYINDEX, s_loadmod_ref);
         lua_pushstring(L, dir);
@@ -945,21 +1155,66 @@ static int load_mods(bool fs, bool lua) {
         else if (lua_toboolean(L, -1)) loaded++;
         lua_pop(L, 1);
     }
+    s_ticks[1] += nnosGetSystemTick() - t0;
+    if (lua && nnosGetSystemTickFrequency() >= 1000) {
+        s64 k = nnosGetSystemTickFrequency() / 1000;
+        lua_pushfstring(L, "%d %d", (int)(s_ticks[0] / k), (int)((s_ticks[1] - s_ticks[0]) / k));
+        lua_setfield(L, LUA_REGISTRYINDEX, "isaaclua.load_ms");
+        heap_note(1);
+    }
     free(all);
     free(on);
     free(ents);
     return loaded;
 }
 
+/* Lua's GC pause: a collection starts when Lua holds this many percent of what the last one left. 120 all the time
+ * kept the shared heap small before the 512 MB budget (heap patch, 0.99.38), but ran the collector nearly all the
+ * time: on the console a room with Egor's mods dropped to 48-57 fps with 15-20 ms Lua spikes at 120 and held 60 fps
+ * at Lua's default 200 (live Lua heap 50-110 MB, ~300 MB free). But luaheap.c never gives a chunk back, so the
+ * biggest pile of garbage counts for good: with big mods Lua took 311 MB before the first room and 374 MB later for
+ * 75-110 MB in use (HW 1.0.24), and the game was left with 42 MB. So 150 while the mods load, where nobody sees a
+ * hitch, and in a run once kPauseFree is not there in one piece (host, 24 mods: Lua's heap 155 -> 127 MB, the same
+ * time per frame); 200 otherwise. */
+enum { kPauseTight = 150, kPauseLoose = 200, kPauseFree = 160 << 20 };
+/* The collector's speed against the allocations. Lua's 200 lets the heap grow by half of what is in use while one collection
+ * runs, and what it grew to is taken from the game for good (HW: 80-180 MB in use, 297-338 MB taken, most of it before the
+ * run's first seconds). 800 takes a third less memory for the same work in total, but in bigger pieces: a heavy frame gets
+ * 1.5 times as long (host). So it is on only where no one sees a frame: mods loading, a run starting. Not at a new floor
+ * (until 1.0.102-s5): by then the heap has its size, and the floor's first second had frames 1.5 times as long. */
+enum { kGcSpeed = 200, kGcHurry = 800 };
+static int s_hurry = 30;  // updates left until the usual speed
+static void gc_hurry(void) {
+    s_hurry = 30;
+    if (L) lua_gc(L, LUA_GCSETSTEPMUL, kGcHurry);
+}
+/* what Lua's heap took: debug.getregistry()["isaaclua.heap_mb"] = {after loading, after the first run's start, a second later} */
+static void heap_note(int i) {
+    size_t taken = 0, used = 0;
+    isaaclua_heap_stats(&taken, &used);
+    lua_getfield(L, LUA_REGISTRYINDEX, "isaaclua.heap_mb");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setfield(L, LUA_REGISTRYINDEX, "isaaclua.heap_mb");
+    }
+    if (lua_rawgeti(L, -1, i) == LUA_TNIL) lua_pushinteger(L, (lua_Integer)(taken >> 20)), lua_rawseti(L, -3, i);
+    lua_pop(L, 2);
+}
+static void gc_hurry_tick(void) {
+    if (!s_hurry || --s_hurry) return;
+    lua_gc(L, LUA_GCSETSTEPMUL, kGcSpeed);
+    heap_note(3);
+}
 static void *s_lua_thread;  // the game's main thread, where mods load and every callback runs
+u8 isaaclua_lua_heap = 1;  // isaaclua.ini lua_heap: Lua's memory in its own chunks (luaheap.c)
+static int core_on_frame_end(lua_State *l), core_net_lobby_fn(lua_State *l), core_net_ui(lua_State *l);  // src/onlinemenu.inc
 static bool lua_start(void) {
     s_lua_thread = nnosGetCurrentThread();
-    L = lua_newstate(l_alloc, NULL);
-    /* GC pause: 120 (a cycle at 1.2x the live size) kept the shared heap small before the 512 MB budget
-     * (heap patch, 0.99.38), but ran the collector nearly all the time: on the console a room with Egor's
-     * mods dropped to 48-57 fps with 15-20 ms Lua spikes at 120 and held 60 fps at Lua's default 200
-     * (live Lua heap 50-110 MB, ~300 MB free) */
-    if (L) lua_gc(L, LUA_GCSETPAUSE, 200);
+    L = lua_newstate(isaaclua_lua_heap ? isaaclua_heap_alloc : l_alloc, NULL);
+    gc_hurry();
+    if (L) lua_gc(L, LUA_GCSETPAUSE, kPauseTight);  // while the mods load; then relieve_low_memory decides
     if (!L) return false;
     static const luaL_Reg libs[] = {
         {"_G", luaopen_base},          {LUA_LOADLIBNAME, luaopen_package}, {LUA_COLIBNAME, luaopen_coroutine},
@@ -994,13 +1249,25 @@ static bool lua_start(void) {
         overlay_add(lua_tostring(L, -1), OVERLAY_ERROR);
         return false;
     }
-    static const luaL_Reg core[] = {{"log", core_log}, {"error", core_error}, {"readfile", core_readfile},
-                                    {"callback_supported", core_supported}, {"callback_keys", core_callback_keys}, {"repplus", core_repplus}, {"repplus_ai", core_repplus_ai},
+    static const luaL_Reg core[] = {{"log", core_log}, {"con_message", core_con_message}, {"on_frame_end", core_on_frame_end}, {"error", core_error}, {"readfile", core_readfile},
+                                    {"callback_supported", core_supported}, {"callback_keys", core_callback_keys}, {"callbacks_changed", core_callbacks_changed}, {"repplus", core_repplus}, {"repplus_freeze", core_repplus_freeze}, {"repplus_end", core_repplus_end}, {"repplus_daily", core_repplus_daily}, {"repplus_day", core_repplus_day}, {"repplus_doors", core_repplus_doors}, {"repplus_quest", core_repplus_quest}, {"repplus_ai", core_repplus_ai},
                                     {"repplus_proc_item", core_rp_proc_item}, {"repplus_je", core_rp_je}, {NULL, NULL}};
     luaL_newlib(L, core);
+    lua_pushcfunction(L, core_net_lobby_fn);
+    lua_setfield(L, -2, "net_lobby_fn");
+    lua_pushcfunction(L, core_net_ui);
+    lua_setfield(L, -2, "net_ui");
+    lua_pushliteral(L, ISAACLUA_VERSION_TEXT);
+    lua_setfield(L, -2, "version");
     native_open(L);
 #ifdef ISAACLUA_DEBUG
     remote_open(L);
+    lua_pushcfunction(L, c_hitch);
+    lua_setfield(L, -2, "hitch");
+#ifndef ISAACLUA_HOST_TEST
+    lua_pushcfunction(L, c_keep_images);
+    lua_setfield(L, -2, "keep_images");
+#endif
 #endif
     lua_getfield(L, LUA_REGISTRYINDEX, "isaaclua.game");
     lua_setfield(L, -2, "game");
@@ -1010,6 +1277,10 @@ static bool lua_start(void) {
     }
     lua_getfield(L, -1, "LoadMod");
     s_loadmod_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    lua_getfield(L, -1, "Callbacks");
+    s_cbs_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    lua_getfield(L, -1, "SetRenderPhase");
+    s_phase_ref = luaL_ref(L, LUA_REGISTRYINDEX);
     lua_getfield(L, -1, "Run");
     s_run_ref = luaL_ref(L, LUA_REGISTRYINDEX);
     lua_getfield(L, -1, "PerfReport");
@@ -1018,6 +1289,7 @@ static bool lua_start(void) {
     s_modoff_ref = luaL_ref(L, LUA_REGISTRYINDEX);
     lua_getfield(L, -1, "EnableMod");
     s_enablemod_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    shader_exports(L);
     lua_pop(L, 1);
     lua_getglobal(L, "Vector");
     api_set_vector_ctor(L);
@@ -1082,6 +1354,11 @@ static void hk_manager_load_configs(void *mgr) {
             /* the Mods menu's switches (ListMods only knows disable.it): ModEntry +312 on, +313 on and content
              * taken (LoadConfigs reads only those). Read from the save before the game mounts it. */
             char *off = isaaclua_save_load_early(kModsOffFile);
+            /* no user known yet (several on the console): the switched-off mods' content is taken this launch, and
+             * a run saved on a launch that knew them may not load ("saved run:" lines below) */
+            if (!off && !isaaclua_save_ready_early())
+                overlay_add("Mods menu switches not readable at boot (no user picked yet): all mods' content loaded",
+                            OVERLAY_WARN);
 #ifdef ISAACLUA_DEBUG
             if (s_defer_fs) load_mods(false, false);  // the user is known now: pick the autotest's batch
             bool filter = off || s_batch_on;
@@ -1171,11 +1448,24 @@ typedef void (*LoadStageFn)(void *, u32, int);
 static LoadStageFn s_load_stage_binary, s_mm_rooms;
 /* A stage read before the mods' content is listed or before the Game exists (the special rooms, stage 0,
  * can be read that early) gets the mods' rooms on the next Level::Init, before the floor is generated:
- * without it `goto s.dice.<mod variant>` finds nothing (Andromeda's abandoned planetarium, HW 0.64). */
+ * without it `goto s.dice.<mod variant>` finds nothing (Andromeda's abandoned planetarium, HW 0.64).
+ * A stage read before the mods were listed also has the game's own file where a mod brings its
+ * resources/rooms/<stage>.stb (REP+ rooms): it is read again after Game::Init, before the run starts (nothing
+ * points at its rooms then; LoadStageBinary drops them first). */
 enum { STAGES_MAX = 64 };
 static u8 s_rooms_pending[STAGES_MAX];  // bit (mode + 1): -1 unresolved, 0 normal, 1 greed
+static u8 s_rooms_early[STAGES_MAX];    // bit mode: read before the mods were listed
+static void *s_rooms_config;            // the RoomConfig of the last load
+static void rp_treasure_forget(void);  // repplus_hooks.inc
 static void hk_load_stage_binary(void *rc, u32 stage, int mode) {
+    rp_treasure_forget();
+    s_rooms_config = rc;
     s_load_stage_binary(rc, stage, mode);
+    if (stage < STAGES_MAX) {
+        int md = mode == -1 ? game_ptr() && (*(u32 *)(game_ptr() + 0x2f0028) & ~1u) == 2 : mode & 1;
+        if (s_content_mods < 0) s_rooms_early[stage] |= (u8)(1u << md);
+        else s_rooms_early[stage] &= (u8)~(1u << md);
+    }
     if (!s_mm_rooms || s_content_mods == 0) return;
     if (s_content_mods < 0 || !game_ptr()) {  // UpdateRooms reads the Game's RoomConfig
         if (stage < STAGES_MAX && mode >= -1 && mode <= 1) s_rooms_pending[stage] |= (u8)(1u << (mode + 1));
@@ -1199,6 +1489,19 @@ static void flush_pending_rooms(void) {
         }
     }
 }
+/* after Game::Init: the stages of this Game's RoomConfig (a member of Game) read before the mods were listed */
+static void reread_early_rooms(const u8 *g) {
+    enum { kGameSpan = 0x2f0028 };
+    if (s_content_mods < 0 || !s_rooms_config || !s_load_stage_binary) return;
+    const u8 *rc = s_rooms_config;
+    bool ours = g && rc >= g && rc < g + kGameSpan;
+    for (u32 st = 0; st < STAGES_MAX; st++)
+        for (int md = 0; md <= 1; md++)
+            if (s_rooms_early[st] >> md & 1) {
+                s_rooms_early[st] &= (u8)~(1u << md);
+                if (ours) hk_load_stage_binary(s_rooms_config, st, md);
+            }
+}
 int isaaclua_content_mods(void) { return s_content_mods; }
 
 /* ------------------------------------------------------------ engine hooks */
@@ -1211,6 +1514,7 @@ static ModView s_rep;
 
 /* nn::hid::GetNpadState, one hook per state type (same layout): the keyboard sees and filters the pads */
 typedef void (*NpadFn)(void *state, const u32 *id);
+static void start_boost_end(void);
 void nnhid_GetNpadStateFullKey(void *, const u32 *) __asm__("_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj");
 void nnhid_GetNpadStateJoyDual(void *, const u32 *) __asm__("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj");
 void nnhid_GetNpadStateJoyLeft(void *, const u32 *) __asm__("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj");
@@ -1221,6 +1525,7 @@ static NpadFn s_npad_orig[NPAD_KINDS];
 #define NPAD_HOOK(i) \
     static void hk_npad##i(void *st, const u32 *id) { \
         s_npad_orig[i](st, id); \
+        start_boost_end(); \
         kb_filter_npad(st, *id); \
     }
 NPAD_HOOK(0)
@@ -1257,10 +1562,33 @@ static bool s_in_run;  // a run is going (game_tick saw it, Game::Exit not yet)
  * goto on HW 0.70) is not a new run, as on PC. Without them the frame count is the signal. */
 static VoidFn s_game_init;
 static bool s_start_pending, s_start_continued;
-static void hk_game_init(void *g) { s_game_init(g); s_start_pending = true, s_start_continued = false; }
+static void hk_game_init(void *g) {
+    s_game_init(g);
+    reread_early_rooms(g);
+    s_start_pending = true, s_start_continued = false;
+}
 typedef void (*StartSavedFn)(void *, const void *);
 static StartSavedFn s_start_saved;
 static void hk_start_saved(void *g, const void *state) { s_start_saved(g, state); s_start_continued = true; }
+/* The game's own log: KAGE_LogMessage is an empty function in the Switch build (0x500520). Its lines about the
+ * saved run go to errors.log: when the game throws a saved run away (Manager::LoadGameState: another modding
+ * state; GameState::read: bad checksum, header or size, and it deletes the file), "Continue" starts a new run
+ * on the first floor, and this says why. */
+static void hk_kage_log(int level, const char *fmt, ...) {
+    (void)level;
+    if (!fmt || (!strstr(fmt, "GameState") && !strstr(fmt, "modding state") && !strstr(fmt, "PersistentData") &&
+                 !strstr(fmt, "hecksum")) ||
+        strncmp(fmt, "Loading GameState", 17) == 0 || strncmp(fmt, "GameState Version Loaded", 24) == 0)
+        return;
+    char line[256], msg[300];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    line[strcspn(line, "\n")] = 0;
+    snprintf(msg, sizeof msg, "saved run: %s", line);
+    overlay_add(msg, OVERLAY_WARN);
+}
 /* one game update ends: fold its Lua time in, and once a second build the line overlay_draw shows */
 static void perf_update(void) {
     if (!g_perf || !L) return;
@@ -1280,9 +1608,13 @@ static void perf_update(void) {
     lua_pushinteger(L, s_perf_updates);
     if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isstring(L, -1)) snprintf(mods, sizeof mods, "%s", lua_tostring(L, -1));
     lua_settop(L, top);
-    snprintf(s_perf_line, sizeof s_perf_line, "%.0f upd/s %.0f fps | lua %.1f ms/upd, max %.1f | %d MB | %s",
+    size_t heap_chunks = 0, heap_used = 0;  // lua_heap: MB Lua holds in its own chunks (live + free blocks)
+    if (isaaclua_lua_heap) isaaclua_heap_stats(&heap_chunks, &heap_used);
+    char heap[24] = "";
+    if (heap_chunks) snprintf(heap, sizeof heap, " (heap %d)", (int)(heap_chunks >> 20));
+    snprintf(s_perf_line, sizeof s_perf_line, "%.0f upd/s %.0f fps | lua %.1f ms/upd, max %.1f | %d MB%s | %s",
              s_perf_updates / secs, s_perf_renders / secs, s_perf_lua / ms / s_perf_updates, s_perf_frame_max / ms,
-             lua_gc(L, LUA_GCCOUNT, 0) / 1024, mods);
+             lua_gc(L, LUA_GCCOUNT, 0) / 1024, heap, mods);
     s_perf_window = now, s_perf_lua = s_perf_frame_max = 0, s_perf_updates = s_perf_renders = 0;
 }
 
@@ -1318,14 +1650,8 @@ static void hk_game_end(void *g, int ending) {
 }
 static VoidFn s_level_init;
 static bool s_level_inited;
-/* Level::Init: a new floor. POST_CURSE_EVAL(curses) right after it (on PC during the generation, so a
- * Curse of the Labyrinth added here does not change the layout); a number replaces the floor's curses
- * (u32 Level+0xc, Level::GetCurses) */
-static void hk_level_init(void *level) {
-    flush_pending_rooms();
-    s_level_init(level);
-    s_level_inited = true;
-    if (!level) return;
+/* POST_CURSE_EVAL(curses): a number replaces the floor's curses (u32 Level+0xc, Level::GetCurses) */
+static void curse_eval(void *level) {
     u32 *curses = (u32 *)((u8 *)level + 0xc);
     int top = run_raw(MC_POST_CURSE_EVAL, false, 0, "i", (lua_Integer)*curses);
     if (top >= 0) {
@@ -1333,6 +1659,34 @@ static void hk_level_init(void *level) {
         if (cb_integer(-1, "MC_POST_CURSE_EVAL", &v)) *curses = (u32)v;
         lua_settop(L, top);
     }
+}
+/* PC runs POST_CURSE_EVAL inside the floor generation (0x710a20 +0x1acc), after the curses are rolled and
+ * before the rooms are laid out, so a Curse of the Labyrinth a mod adds makes an XL floor (and one it takes away
+ * leaves a normal one). Switch Level::Init (0x3e0688) rolls the curses into Level+0xc up to 0x3e0d34, then calls
+ * HUD::InvalidateCraftingItem(hud, NULL) through its PLT (0x3e0d48) and only then RoomConfig::ClearGeneratedRooms
+ * and generate_*: the callback runs from that call. Level::Init's hook falls back to after the generation if the
+ * call was not seen (another build of the game). */
+static void *s_init_level;   // the Level whose Init is running
+static bool s_curse_done;
+typedef void (*CraftFn)(void *, void *);
+static CraftFn s_invalidate_crafting;
+enum { kOff_LevelInitCraftingRet = 0x3e0d4c };
+static void hk_invalidate_crafting(void *hud, void *player) {
+    if (s_init_level && !s_curse_done &&
+        (uintptr_t)__builtin_return_address(0) == s_rep.base + kOff_LevelInitCraftingRet) {
+        s_curse_done = true;
+        curse_eval(s_init_level);
+    }
+    s_invalidate_crafting(hud, player);
+}
+static void hk_level_init(void *level) {
+    flush_pending_rooms();
+    rp_treasure_forget();
+    s_init_level = level, s_curse_done = false;
+    s_level_init(level);
+    s_init_level = NULL;
+    s_level_inited = true;
+    if (level && !s_curse_done) curse_eval(level);
 }
 /* Level::Init from Lua (the console's reseed): through the hook, so POST_CURSE_EVAL and POST_NEW_LEVEL
  * follow as on PC, where reseed runs the same Level::Init that fires them */
@@ -1348,6 +1702,11 @@ void isaaclua_level_init(void *level) {
  * teleports that leave a stale LeaveDoor can hit a neighbour without room data: a null read, the game crashes
  * (HW 0.63, Andromeda's Gravity Shift: get_target_slot+0x98, room 127). Then LeaveDoor is cleared, as PC mods
  * do before a teleport; a target without room data keeps the player in the current room. */
+/* The game also reads the data of the room it came from (0x3d9f28: LastRoomIdx, Level+0x2155c, in the dimension that
+ * was current). Entering the current room again keeps LastRoomIdx, and so do some moves from off-grid rooms, but
+ * the index can belong to another dimension: the first room of the Death Certificate area (dimension 2) came from the
+ * floor's room 84, which has no data in dimension 2: a null read (HW 1.0.17, ChangeRoom+0x490). Then the current
+ * room is taken as the last one. Leaving dimension 2 restores the saved indexes (0x3d9b54), nothing to fix there. */
 /* Low memory before a room loads. Every heap allocation (the game's, Lua's) comes from the same malloc, and the
  * game keeps every .anm2 it read for the rest of the run: AnmCache::FreeUnreferencedEntries runs only from the
  * console's clearcache, the mods' reset and the language switch, FreeUnreferencedImages from Level::Init. With
@@ -1361,9 +1720,32 @@ static void keep_drop_all(void);
 static void keep_drop_all(void) {}
 #endif
 static bool s_mem_low;  // set by a failed big allocation: the caches are freed at the next safe point
+/* The biggest block malloc gives now, in steps of 16 MB up to kLowMem (64: not low). */
+static int free_level(void) {
+    for (int mb = kLowMem >> 20; mb > 0; mb -= 16) {
+        void *p = malloc((size_t)mb << 20);
+        if (p) { free(p); return mb; }
+    }
+    return 0;
+}
+/* Is it time to free the caches at this level? With many big mods the heap stays under kLowMem for good (HW 1.0.24:
+ * 42-61 MB for 15 minutes), and freeing every second (a full Lua collection, every .anm2 read again) then costs
+ * far more than it gives: again only after a further drop, and not more often than every 20 s while over 16 MB. */
+static int s_low_level = kLowMem >> 20;  // free_level() after the last time
+static u64 s_low_time;                   // when that was, seconds (0: never)
+static bool low_memory_due(int level, bool failed, u64 now) {
+    if (failed) return true;
+    if (level >= kLowMem >> 20) return s_low_level = level, false;
+    if (level >= s_low_level) return false;
+    return level <= 16 || !s_low_time || now - s_low_time >= 20;
+}
 static void relieve_low_memory(void) {
-    void *probe = s_mem_low ? NULL : malloc(kLowMem);
-    if (probe) { free(probe); return; }
+    void *room = malloc(kPauseFree);
+    if (L) lua_gc(L, LUA_GCSETPAUSE, room ? kPauseLoose : kPauseTight);
+    free(room);
+    s64 f = nnosGetSystemTickFrequency();
+    u64 now = f > 0 ? (u64)(nnosGetSystemTick() / f) + 1 : 1;
+    if (!low_memory_due(s_mem_low ? 0 : free_level(), s_mem_low, now)) return;
     s_mem_low = false;
     typedef void (*AnmFn)(void *);
     static AnmFn entries, images;
@@ -1376,6 +1758,7 @@ static void relieve_low_memory(void) {
     if (L) lua_gc(L, LUA_GCCOLLECT, 0);
     keep_drop_all();
     if (cache && entries && images) entries(cache), images(cache);
+    s_low_level = free_level(), s_low_time = now;
     static bool told;
     if (!told) told = true, overlay_add("low memory: freed the animation cache and Lua garbage", OVERLAY_WARN);
 }
@@ -1433,10 +1816,37 @@ static void hk_level_change_room(void *level, int idx, int dim) {
                 }
             }
         }
+        int *last = (int *)(lv + 0x2155c);
+        bool same = idx == cur && to_dim == cur_dim, leaves_dim2 = cur_dim == 2 && to_dim != 2;
+        /* 0x3d9c08..0x3d9c50: the other moves that keep LastRoomIdx */
+        bool keeps = same || idx == -14 || (idx >= 0 ? cur == -15 || cur == -14 :
+                     cur < 0 && cur != -13 && cur != -11 && cur != -4 && cur != -3);
+        if (keeps && !leaves_dim2) {
+            u8 *from = by_idx(lv, *last, cur_dim), *here = by_idx(lv, cur, cur_dim);
+            if ((!from || !*(u8 **)(from + 0x10)) && here && *(u8 **)(here + 0x10)) *last = cur;
+        }
     }
+    s64 t0 = hitch_clock();
     relieve_low_memory();
     s_level_change_room(level, idx, dim);
+    hitch_add(HI_CHANGE, t0);
     s_room_changed = true;
+}
+
+/* Level::try_display_room(room, from, slot), the map: UpdateVisibility calls it for the rooms behind every door of a room just
+ * entered. A door can lead to a grid index without a room (GetRoomByIdx then gives an empty descriptor): the game reads its
+ * data all the same (its own calls inside try_display_room ask first), a null read (HW 1.0.102, 2026-12-24, 0x3d9034, a run with the Red Key). Nothing to show there. */
+typedef bool (*DisplayRoomFn)(void *level, u8 *room, u8 *from, int slot);
+static DisplayRoomFn s_try_display_room;
+static bool hk_try_display_room(void *level, u8 *room, u8 *from, int slot) {
+    if (room && *(u8 **)(room + 0x10)) return s_try_display_room(level, room, from, slot);
+    const u8 *lv = level, *here = *(u8 *const *)(lv + 0x21550);
+    const u8 *door = here && slot >= 0 && slot < 8 ? *(u8 *const *)(here + 0xe30 + 8 * slot) : NULL;
+    char msg[112];
+    snprintf(msg, sizeof msg, "door %d of room %d leads to room %d, which is not there (dimension %d)", slot,
+             *(const int *)(lv + 0x21558), door ? *(const int *)(door + 0x30c) : -1, *(const int *)(lv + 0x21560));
+    overlay_add(msg, OVERLAY_WARN);
+    return false;
 }
 
 static u32 s_last_frame, s_last_stage, s_last_enter;
@@ -1446,16 +1856,20 @@ static u8 *s_last_room;
  * Game::Init hook the new run is known before that update, so hk_game_update fires them here first. */
 static void game_start_events(void) {
     u8 *g = game_ptr(), *r = room_ptr();
-    if (!g || !s_game_init || !s_start_pending) return;
+    /* Game::Init runs for a new Game object only (execute_start_game 0x3f920c), the later runs of a session use it again:
+     * they had these events after their first update (HW 2026-12-23, two runs of one launch compared) */
+    if (!g || !s_game_init || (!s_start_pending && s_in_run)) return;
     bool continued = s_start_continued;
     s_start_pending = s_start_continued = false;
     s_level_inited = false;
+    gc_hurry();
     run(MC_POST_NEW_LEVEL, false, 0, NULL, 0, 0);
     s_room_changed = false;
     run(MC_POST_NEW_ROOM, false, 0, NULL, 0, 0);
     run_args(MC_POST_GAME_STARTED, false, 0, "b", (int)continued);
     s_in_run = true, s_last_frame = *(u32 *)(g + kGame_FrameCount), s_last_stage = *(u32 *)(g + kGame_Stage);
     s_last_enter = r ? *(u32 *)(r + kRoom_EnterFrame) : 0, s_last_room = r;
+    heap_note(2);
 }
 
 static void game_tick(void) {
@@ -1475,17 +1889,22 @@ static void game_tick(void) {
     s_start_pending = s_start_continued = false;
     bool new_level = s_level_init ? s_level_inited : stage != last_stage;
     s_level_inited = false;
-    if (new_run || new_level) run(MC_POST_NEW_LEVEL, false, 0, NULL, 0, 0);
+    if (new_run) gc_hurry();
+    s64 t0 = hitch_clock();
+    if (new_run || new_level) run(MC_POST_NEW_LEVEL, false, 0, NULL, 0, 0), hitch_add(HI_LEVEL, t0);
     /* a new level always enters its start room: PC fires POST_NEW_ROOM after every POST_NEW_LEVEL. A reseed on
      * frame 0 (a mod's POST_GAME_STARTED) builds the level again with the same enter frame and Room object, so
      * without new_level here mods kept the old level's room (MinimapAPI's player position: rooms next to a
      * wrong room shown on the map, HW 0.99.127) */
     bool new_room = new_run || new_level || enter != last_enter || r != last_room || s_room_changed;
     s_room_changed = false;
-    if (new_room) run(MC_POST_NEW_ROOM, false, 0, NULL, 0, 0);
+    t0 = hitch_clock();
+    if (new_room) run(MC_POST_NEW_ROOM, false, 0, NULL, 0, 0), hitch_add(HI_ROOM, t0);
     if (new_run) run_args(MC_POST_GAME_STARTED, false, 0, "b", (int)continued);
     s_in_run = true, last_frame = frame, last_stage = stage, last_enter = enter, last_room = r;
     run(MC_POST_UPDATE, false, 0, NULL, 0, 0);
+    if (new_run) heap_note(2);
+    gc_hurry_tick();
     kb_end_update();
 #undef last_frame
 #undef last_stage
@@ -1517,15 +1936,154 @@ void isaaclua_remote_tick(bool render) {
     remote_frame(L);
 }
 #endif
-static void hk_hud_render(void *hud) {
-    if (s_defer_lua) lua_load_deferred();  // Manager::LoadConfigs never came: run the Lua now
-    s_hud_render(hud);
-    g_engine_ready = true;
+/* Crash 1.0.2 (re/crash_1.0.2_hudrender.md): a stray write (a Vector2) landed on a mod's _ENV upvalue, which
+ * still said "table" but pointed nowhere, and the next global lookup in that mod's callback crashed the game.
+ * Before the callbacks of a frame run, each callback's _ENV is checked without touching what it points to
+ * (only its tag and raw pointer are read): a table pointer that is not mapped memory is put back to the globals table and
+ * reported once (errors.log), with the value, to find who writes there. */
+#include "lobject.h"
+#include "lfunc.h"
+#include "lstring.h"
+static TString *s_env_name;  // the interned "_ENV" (fixed by the lexer, never collected)
+/* the Lua closures of all callbacks, gathered again only after an Add/RemoveCallback (core.callbacks_changed):
+ * walking every callback list by name each frame was ~4% of a heavy mod's frame (Epiphany, ~800 callbacks).
+ * The callback lists keep these closures alive until a removal, which makes the next check gather anew. */
+static int s_cbs_version = 1, s_guard_version;
+static LClosure **s_guard_fns;
+static int s_guard_n, s_guard_cap;
+int core_callbacks_changed(lua_State *l) { (void)l; s_cbs_version++; return 0; }
+static void env_guard_repair(LClosure *target, int u, uintptr_t v, bool report);
+static void env_guard_gather(void) {
+    s_guard_n = 0;
+    int top = lua_gettop(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s_cbs_ref);
+    lua_pushnil(L);
+    while (lua_next(L, -2)) {  // id -> list
+        if (lua_type(L, -1) == LUA_TTABLE) {
+            lua_Integer n = (lua_Integer)lua_rawlen(L, -1);
+            for (lua_Integer i = 1; i <= n; i++) {
+                if (lua_rawgeti(L, -1, i) == LUA_TTABLE && lua_getfield(L, -1, "fn") == LUA_TFUNCTION && !lua_iscfunction(L, -1)) {
+                    if (s_guard_n == s_guard_cap) {
+                        int cap = s_guard_cap ? s_guard_cap * 2 : 256;
+                        LClosure **a = realloc(s_guard_fns, (size_t)cap * sizeof *a);
+                        if (!a) { lua_settop(L, top); s_guard_n = 0; return; }
+                        s_guard_fns = a, s_guard_cap = cap;
+                    }
+                    s_guard_fns[s_guard_n++] = (LClosure *)lua_topointer(L, -1);
+                }
+                lua_settop(L, top + 3);  // callbacks, id, list
+            }
+        }
+        lua_pop(L, 1);
+    }
+    lua_settop(L, top);
+    s_guard_version = s_cbs_version;
+}
+static void env_guard(void) {
+    if (!L || s_cbs_ref == LUA_NOREF) return;
+    if (!s_env_name) s_env_name = luaS_new(L, "_ENV");
+    if (s_guard_version != s_cbs_version) env_guard_gather();
+    static int s_reported;
+    uintptr_t good = 0;  // the same table for nearly every callback (the globals): looked at once a frame
+    for (int i = 0; i < s_guard_n; i++) {
+        LClosure *cl = s_guard_fns[i];
+        for (int u = 1; u <= cl->nupvalues && u <= cl->p->sizeupvalues; u++) {
+            if (cl->p->upvalues[u - 1].name != s_env_name || !cl->upvals[u - 1]) continue;
+            const TValue *tv = cl->upvals[u - 1]->v;
+            uintptr_t v = (uintptr_t)tv->value_.gc;
+            if (!ttistable(tv) || v == good) continue;
+            if (isaaclua_mem_ok((const void *)v, 0x38, true)) { good = v; continue; }
+            env_guard_repair(cl, u, v, s_reported++ < 8);
+        }
+    }
+}
+/* a callback's _ENV was overwritten: put the globals back (upvalue u of the closure) and, the first times, name the
+ * mod in errors.log (its callback entry, found by walking the lists: this happens almost never) */
+static void env_guard_repair(LClosure *target, int u, uintptr_t v, bool report) {
+    int top = lua_gettop(L);
+    bool fixed = false;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s_cbs_ref);
+    lua_pushnil(L);
+    while (!fixed && lua_next(L, -2)) {  // id -> list
+        if (lua_type(L, -1) == LUA_TTABLE) {
+            lua_Integer n = (lua_Integer)lua_rawlen(L, -1);
+            for (lua_Integer i = 1; i <= n && !fixed; i++) {
+                if (lua_rawgeti(L, -1, i) == LUA_TTABLE && lua_getfield(L, -1, "fn") == LUA_TFUNCTION
+                    && (LClosure *)lua_topointer(L, -1) == target) {
+                    lua_pushglobaltable(L);
+                    lua_setupvalue(L, -2, u);
+                    fixed = true;
+                    if (report) {
+                        char msg[200], mod[64] = "?";
+                        if (lua_getfield(L, -2, "dir") == LUA_TSTRING) snprintf(mod, sizeof mod, "%s", lua_tostring(L, -1));
+                        else if (lua_getfield(L, -3, "mod") == LUA_TTABLE && lua_getfield(L, -1, "Name") == LUA_TSTRING)
+                            snprintf(mod, sizeof mod, "%s", lua_tostring(L, -1));
+                        snprintf(msg, sizeof msg, "memory overwritten: _ENV of a callback (%s) was 0x%016llx, put back",
+                                 mod, (unsigned long long)v);
+                        overlay_add(msg, OVERLAY_WARN);
+                    }
+                }
+                lua_settop(L, top + 3);  // callbacks, id, list
+            }
+        }
+        lua_settop(L, top + 2);  // callbacks, id
+    }
+    lua_settop(L, top);
+}
+/* POST_RENDER. PC (isaac-ng.exe 1.7.9b): Game::Render (0x6ce770) calls Room::Render or, during a transition,
+ * RoomTransition::Render (0x6cec6e, 0x6cec77), then POST_RENDER (0x6cec7c), and only then the damage flash, the
+ * color modifier of the room (0x6ced97..), HUD::Render (0x6cef99), the pause and game over screens and the mod
+ * shaders. So what mods draw lies over the room and under the HUD. The same place on Switch is the return of these
+ * two calls (0x35270c, 0x352718).
+ * The loader's own (the console, GET_SHADER_PARAMS) and the Repentance+ layer's (its HUD parts) drawing runs after
+ * HUD::Render, the overlay after the whole Game::Render (prelude render_phase). Without the room hooks the mods'
+ * run right before HUD::Render; without a Game::Render hook everything runs after HUD::Render. */
+static VoidFn s_game_render;
+enum { kOff_GameRenderTransitionRet = 0x352710, kOff_GameRenderRoomRet = 0x35271c };
+static VoidFn s_room_render, s_transition_render;
+static bool s_frame_started;  // this frame's input step and _ENV check ran
+static bool s_mods_rendered;  // this frame's POST_RENDER of the mods ran
+static void render_phase(int p) {
+    if (!L || s_phase_ref == LUA_NOREF) return;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s_phase_ref);
+    if (p) lua_pushinteger(L, p);
+    else lua_pushnil(L);
+    if (lua_pcall(L, 1, 0, 0) != LUA_OK) lua_pop(L, 1);
+}
+static void render_start(void) {
+    if (s_frame_started) return;
+    s_frame_started = true;
     g_render_frames++;
     kb_frame();
+    env_guard();
+}
+static void post_render(void) {
     g_in_render = true;
     run(MC_POST_RENDER, false, 0, NULL, 0, 0);
     g_in_render = false;
+}
+/* core.on_frame_end(fn): the debug console, over the HUD and what mods draw */
+static int s_frame_end_ref = LUA_NOREF;
+static int core_on_frame_end(lua_State *l) {
+    lua_settop(l, 1);
+    s_frame_end_ref = luaL_ref(l, LUA_REGISTRYINDEX);
+    return 0;
+}
+static void frame_end(void) {
+    if (!L || s_frame_end_ref == LUA_NOREF) return;
+    g_in_render = true;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s_frame_end_ref);
+    if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+        overlay_add(lua_tostring(L, -1), OVERLAY_ERROR);
+        lua_pop(L, 1);
+        luaL_unref(L, LUA_REGISTRYINDEX, s_frame_end_ref), s_frame_end_ref = LUA_NOREF;
+        kb_console(false);
+    }
+    g_in_render = false;
+}
+static void render_tail(void) {
+    render_start();
+    frame_end();
     kb_end_render();
     kb_draw();
     overlay_draw();
@@ -1533,6 +2091,89 @@ static void hk_hud_render(void *hud) {
     isaaclua_remote_tick(true);
 #endif
     s_perf_renders++;
+    s_frame_started = s_mods_rendered = false;
+}
+/* A Lua call that draws into a texture while a frame is drawn (HUD:ShowItemText and ShowFortuneText, UsePill,
+ * glitched items, backdrops). The engine only queues images: Manager::Present draws the queue into the render target
+ * set at that moment. The engine calls these functions from updates, with an empty queue. From a render callback the
+ * room drawn so far would land in the texture (the name paper with a copy of the screen) and be missing on the
+ * screen, so the queue goes to its own target first. PushRenderTarget starts every such function. */
+static void (*s_push_target)(void);
+static VoidFn s_present_no_swap;
+static void *s_gfx_mgr;
+static bool s_in_game_render;
+static void hk_push_target(void) {
+    lua_Debug ar;
+    if (s_in_game_render && L && lua_getstack(L, 0, &ar)) s_present_no_swap(s_gfx_mgr);
+    s_push_target();
+}
+static void render_mods(void) {
+    if (!s_game_render || !g_engine_ready || s_mods_rendered) return;
+    s_mods_rendered = true;
+    render_start();
+    render_phase(2);
+    post_render();
+    render_phase(0);
+}
+static void hk_room_render(void *room) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    s_room_render(room);
+    if (ret == s_rep.base + kOff_GameRenderRoomRet) render_mods();
+}
+static void hk_transition_render(void *t) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    s_transition_render(t);
+    if (ret == s_rep.base + kOff_GameRenderTransitionRet) render_mods();
+}
+static void hk_hud_render(void *hud) {
+    if (s_defer_lua) lua_load_deferred();  // Manager::LoadConfigs never came: run the Lua now
+    render_mods();  // unless they ran after the room
+    s_hud_render(hud);
+    g_engine_ready = true;
+    render_start();
+    if (!s_game_render) {
+        post_render();
+        render_tail();
+        return;
+    }
+    render_phase(1);  // the loader's and Repentance+'s own drawing, with the HUD
+    post_render();
+    render_phase(0);
+}
+/* shader.c: mod shaders. PC pushes their render targets after the hallucination snapshot's and before the color
+ * mod's (0x6ceb69), and draws them at the very end of Game::Render (0x6cf214). On Switch the calls next to these
+ * two places are RoomTransition::IsRendering (0x35262c) and Leaderboard::Render (0x352a44) */
+enum { kOff_GameRenderShaderPushRet = 0x352630, kOff_GameRenderLeaderboardRet = 0x352a48 };
+static bool (*s_transition_is_rendering)(const void *);
+static VoidFn s_leaderboard_render;
+static bool hk_transition_is_rendering(const void *t) {
+    if ((uintptr_t)__builtin_return_address(0) == s_rep.base + kOff_GameRenderShaderPushRet) shader_push();
+    return s_transition_is_rendering(t);
+}
+static void hk_leaderboard_render(void *lb) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    s_leaderboard_render(lb);
+    if (ret != s_rep.base + kOff_GameRenderLeaderboardRet || !g_engine_ready) return;
+    perf_begin();
+    shader_apply(L);
+    perf_end();
+}
+bool pcx_load(u8 *image, const u8 *file, u32 size, const char *path);  // pcx.c: the game's images, decoded faster
+bool pcx_install(void *orig, void *(*find)(const char *name));
+#ifndef ISAACLUA_HOST_TEST  // overlap.c
+bool overlap_install(uintptr_t base, void *(*hook)(const char *name, void *fn, void *real), void *(*find)(const char *name));
+void overlap_start(void);
+static void *overlap_hook(const char *name, void *fn, void *real) { return hook_got_to(&s_rep, name, fn, real); }
+#endif
+static void hk_game_render(void *game) {
+#ifndef ISAACLUA_HOST_TEST
+    overlap_start();
+#endif
+    s_in_game_render = true;
+    s_game_render(game);
+    shader_frame_end();
+    if (g_engine_ready) render_tail();
+    s_in_game_render = false;
 }
 
 /* Game::Exit(shouldSave): leaving the run (to the menu, or before a new one starts) */
@@ -1596,6 +2237,8 @@ typedef u64 (*UsePillFn)(void *, int, int, u32);
 static UsePillFn s_use_pill;
 static void rp_pre_use_pill(void *p, int effect, int color);  // repplus_hooks.inc
 static float rp_player_dmg(void *p, float amount, u64 flags, const void *ref);  // repplus_hooks.inc
+static int rp_empty_pool(uintptr_t lr, int type, int outer);  // repplus_hooks.inc
+static u32 rp_get_coll_flags(uintptr_t lr, u32 flags);  // repplus_hooks.inc
 static int rp_spawn_extra(uintptr_t lr, void *spawner, u32 type, u32 var);  // repplus_hooks.inc
 static u64 hk_use_pill(void *p, int effect, int color, u32 flags) {
     rp_pre_use_pill(p, effect, color);
@@ -1605,35 +2248,58 @@ static u64 hk_use_pill(void *p, int effect, int color, u32 flags) {
     return r;
 }
 
-/* ItemPool::GetCollectible(pool, seed, flags, default): POST_GET_COLLECTIBLE(item, pool, decrease, seed), an
- * integer result replaces the item. Flag 1 is "don't decrease" (the item is not removed from the pool). The
- * game calls itself back for some pools: only the outermost call reaches mods, once per roll as on PC. */
+/* ItemPool::GetCollectible(pool, seed, flags, default): PRE_GET_COLLECTIBLE(pool, decrease, seed) and
+ * POST_GET_COLLECTIBLE(item, pool, decrease, seed), any integer but 0 replaces the item (glitched items are negative).
+ * Flag 1 is "don't decrease" (the item is not removed from the pool). As in PC 0x701230: both run for every call, also
+ * the game's own nested one for an empty pool (0x70170d) and a mod's from inside these callbacks (core.sym gives Lua
+ * this hook); neither runs for pool -1 or with TMTRAINER, and the fixed items of some challenges skip POST. */
 typedef int (*GetCollectibleFn)(void *, int, u32, u32, int);
 static GetCollectibleFn s_get_collectible;
-static int s_get_collectible_depth;
+static int s_get_collectible_type;  // pool of the call that is running (for a nested call: its caller's)
+static bool pool_has_tmtrainer(void) {
+    typedef void *(*OwnerFn)(void *, int, void **, bool);
+    static OwnerFn owner;
+    if (!owner) owner = (OwnerFn)api_sym("_ZN15IsaacRepentance13PlayerManager21FirstCollectibleOwnerENS_16eCollectibleTypeEPPNS_3RNGEb");
+    u8 *g = game_ptr();
+    return owner && g && owner(g + 0x25c40, 721, NULL, true);
+}
+/* the returns before the roll (Switch 0x3c64d4..0x3c668c, PC 0x7013b4..0x7015e3); challenges 1 and 18 give an item of
+ * their list, or go on to the roll once the list is used up (not told apart here) */
+static bool pool_fixed_item(int type) {
+    const u8 *g = game_ptr();
+    switch (g ? *(const int *)(g + 0x26fb1c) : 0) {
+    case 16: case 45: return type == 2;
+    case 1: case 18: case 47: case 51: return type == 0;
+    default: return false;
+    }
+}
 static int hk_get_collectible(void *pool, int type, u32 seed, u32 flags, int def) {
-    /* PRE_GET_COLLECTIBLE(pool, decrease, seed): an item id replaces the roll (the pool is not touched) */
-    if (s_get_collectible_depth == 0 && s_cb_used[MC_PRE_GET_COLLECTIBLE]) {
-        int item = 0;
-        s_get_collectible_depth++;
-        int top = run_raw(MC_PRE_GET_COLLECTIBLE, false, 0, "ibi", (lua_Integer)type, (int)!(flags & 1),
-                          (lua_Integer)seed);
-        s_get_collectible_depth--;
+    uintptr_t lr = (uintptr_t)__builtin_return_address(0);
+    int outer = s_get_collectible_type;
+    flags = rp_get_coll_flags(lr, flags);
+    bool no_pool = type == -1;
+    type = rp_empty_pool(lr, type, outer);  // changes only the game's own nested call for an empty pool
+    if (type < 0 && !no_pool) return 25;    // Breakfast
+    bool callbacks = (s_cb_used[MC_PRE_GET_COLLECTIBLE] || s_cb_used[MC_POST_GET_COLLECTIBLE]) && !no_pool &&
+                     !pool_has_tmtrainer();
+    lua_Integer v;
+    if (callbacks && s_cb_used[MC_PRE_GET_COLLECTIBLE]) {  // an item replaces the roll (the pool is not touched)
+        int item = 0, top = run_raw(MC_PRE_GET_COLLECTIBLE, false, 0, "ibi", (lua_Integer)type, (int)!(flags & 1),
+                                    (lua_Integer)seed);
         if (top >= 0) {
-            lua_Integer v;
-            if (cb_integer(-1, "MC_PRE_GET_COLLECTIBLE", &v) && v > 0) item = (int)v;  // PC: any non-0
+            if (cb_integer(-1, "MC_PRE_GET_COLLECTIBLE", &v)) item = (int)v;
             lua_settop(L, top);
         }
-        if (item > 0) return item;
+        if (item != 0) return item;
     }
-    s_get_collectible_depth++;
+    s_get_collectible_type = type;
     int item = s_get_collectible(pool, type, seed, flags, def);
-    if (--s_get_collectible_depth > 0) return item;
+    s_get_collectible_type = outer;
+    if (!callbacks || pool_fixed_item(type)) return item;
     int top = run_raw(MC_POST_GET_COLLECTIBLE, false, 0, "iibi", (lua_Integer)item, (lua_Integer)type,
                       (int)!(flags & 1), (lua_Integer)seed);
     if (top >= 0) {
-        lua_Integer v;
-        if (cb_integer(-1, "MC_POST_GET_COLLECTIBLE", &v) && v > 0) item = (int)v;  // PC 0x701865: non-0
+        if (cb_integer(-1, "MC_POST_GET_COLLECTIBLE", &v) && v != 0) item = (int)v;
         lua_settop(L, top);
     }
     return item;
@@ -1757,6 +2423,7 @@ static SpawnExFn s_spawn_ex;
 static int s_spawn_ex_depth;
 static void *hk_spawn_ex(void *g, u32 type, u32 var, const Vector2 *pos, const Vector2 *vel, void *spawner, u32 sub,
                          u32 seed, u32 flags) {
+    if (rd_no_chest((uintptr_t)__builtin_return_address(0))) return NULL;
     if (s_cb_used[MC_PRE_ENTITY_SPAWN] && s_spawn_ex_depth == 0 && pos && vel) {
         s_spawn_ex_depth++;
         int top = run_raw(MC_PRE_ENTITY_SPAWN, false, 0, "iiivvei", (lua_Integer)type, (lua_Integer)var,
@@ -1790,7 +2457,7 @@ static void *hk_spawn_ex(void *g, u32 type, u32 var, const Vector2 *pos, const V
  * as they are, which also keeps a callback from calling itself. */
 enum { INPUT_PRESSED = 0, INPUT_TRIGGERED = 1, INPUT_VALUE = 2 };
 static void *s_input_ent;  // the entity of the Manager::IsAction* call running now
-static bool input_override(int hook, u32 action, double *out) {
+static bool input_ask(int hook, int pc_action, double *out) {
     if (!L || !s_cb_used[MC_INPUT_ACTION] || nnosGetCurrentThread() != s_lua_thread) return false;  // Lua is not thread-safe
     lua_Debug ar;
     if (lua_getstack(L, 0, &ar)) return false;  // Lua is running
@@ -1803,7 +2470,7 @@ static bool input_override(int hook, u32 action, double *out) {
     if (s_input_ent) api_push_entity(L, (u8 *)s_input_ent);
     else lua_pushnil(L);
     lua_pushinteger(L, hook);
-    lua_pushinteger(L, action);
+    lua_pushinteger(L, pc_action);
     bool r = false;
     if (lua_pcall(L, 5, 1, 0) != LUA_OK) {
         overlay_add(lua_tostring(L, -1), OVERLAY_ERROR);
@@ -1823,18 +2490,45 @@ static bool input_override(int hook, u32 action, double *out) {
     lua_settop(L, top);
     return r;
 }
+static bool input_override(int hook, u32 action, double *out) { return input_ask(hook, api_action_to_pc(action), out); }
+/* The PC game also asks for three actions the Switch build does not have: MUTE and FULLSCREEN (triggered) once per
+ * Manager::Update in a run (60 a second, paused or not; PC 0x8afc60, right after the input is polled), and RESTART
+ * (pressed) at the start of Game::ProcessInput (PC 0x6cda60). Mods count on them: Da Rules' clock is the FULLSCREEN
+ * question, and without it its search stayed at the first item found. There is nothing here for an answer to switch,
+ * so it is dropped. */
+enum { PC_ACTION_RESTART = 16, PC_ACTION_FULLSCREEN = 17, PC_ACTION_MUTE = 18 };
+#define kPollFromUpdateRet 0x3f8f08  /* Manager::Update, after its call of KAGE::Input::Manager::Poll */
+static void ask_pc_actions(void) {
+    double v;
+    input_ask(INPUT_TRIGGERED, PC_ACTION_MUTE, &v);
+    input_ask(INPUT_TRIGGERED, PC_ACTION_FULLSCREEN, &v);
+}
+static VoidFn s_input_poll, s_game_process_input;
+static void hk_input_poll(void *im) {
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    s_input_poll(im);
+    if (ret - (uintptr_t)s_rep.base != kPollFromUpdateRet) return;  // loading screens poll too
+    u8 *mgr = manager_ptr();
+    if (mgr && *(s32 *)(mgr + 8) == 2) ask_pc_actions();  // eState 2: a run
+}
+static void hk_game_process_input(void *game) {
+    double v;
+    input_ask(INPUT_PRESSED, PC_ACTION_RESTART, &v);
+    s_game_process_input(game);
+}
 typedef bool (*ActionBoolFn)(void *, u32, u32, u32 *);
 typedef float (*ActionValueFn)(void *, u32, u32, u32 *);
 static ActionBoolFn s_action_pressed, s_action_triggered;
 static ActionValueFn s_action_value;
 static u32 s_block_actions;  // bit per action id: reported up while the Mods menu code calls the game's menus
 static bool hk_action_pressed(void *im, u32 action, u32 ctrl, u32 *p) {
+    uintptr_t lr = (uintptr_t)__builtin_return_address(0);
     double v;
     if (action < 32 && (s_block_actions >> action & 1)) return false;
     int je = rp_je_action(0, im, action, ctrl, p);
     if (je >= 0) return je;
     if (input_override(INPUT_PRESSED, action, &v)) return v != 0;
-    return s_action_pressed(im, action, ctrl, p);
+    return rp_camo_pressed(s_action_pressed(im, action, ctrl, p), action, lr);
 }
 static bool hk_action_triggered(void *im, u32 action, u32 ctrl, u32 *p) {
     double v;
@@ -1875,6 +2569,7 @@ static float hk_mgr_value(u32 action, u32 ctrl, void *ent) {
     return r;
 }
 #ifdef ISAACLUA_HOST_TEST
+void test_pc_actions(void) { ask_pc_actions(); }  // what Manager::Update adds in a frame
 bool test_action_pressed(u32 action) { return hk_action_pressed(NULL, action, 0, NULL); }
 float test_action_value(u32 action) { return hk_action_value(NULL, action, 0, NULL); }
 void test_set_action_originals(void *pressed, void *triggered, void *value) {
@@ -1891,7 +2586,7 @@ void test_set_action_originals(void *pressed, void *triggered, void *value) {
  * sdmc:/isaaclua/mods_off.txt (save data; disable.it can't be written into romfs): the mod's callbacks
  * and resources/ stop or start at once, a mod off at the start runs its main.lua when switched on (0.99.47);
  * content/ the game reads itself follows at the next start. */
-enum { kMenuStateGame = 3, kMenuStateMods = 16 };
+enum { kMenuStateGame = 3, kMenuStateDaily = 4, kMenuStateMods = 16 };
 enum { kActConfirm = 14, kActBack = 15, kActUp = 19, kActDown = 20, kActModsToggle = 23 };
 #define kMM_State 56            /* MenuManager::eState */
 #define kMM_Camera 60           /* Vector2 */
@@ -1910,7 +2605,8 @@ enum { kActConfirm = 14, kActBack = 15, kActUp = 19, kActDown = 20, kActModsTogg
  * menu_anm2_write). The game's cursor is hidden: moving it by an offset while it stayed on OPTIONS made it jump,
  * and the menu font MODS did not look like the drawn entries (HW 2026-11-13). */
 static const float kPcItemD[5][2] = {{-2, -5}, {-3, -9}, {-5, -16}, {1, 10}, {0, 5}};  // PC Item1-5 less Switch's
-static const float kPcCursor[6][2] = {{168, 68}, {171, 94}, {172, 122}, {176, 152}, {182, 181}, {187, 211}};
+static const float kPcCursor[6][2] = {{168, 68}, {171, 94}, {172, 122}, {176, 152}, {182, 181}, {187, 211}};  // REP+'s too
+static const float kSwCursor[5][2] = {{169, 72}, {172, 102}, {174, 138}, {180, 169}, {186, 206}};
 #define kPcModsX 0.0f           /* our "Mods" frames are placed on the paper itself */
 #define kPcModsY 0.0f
 #define kModsRow 3
@@ -1980,15 +2676,40 @@ static void mods_off_save(void) {
 /* the anm2 the main menu's MODS and cursor are drawn from (see hk_game_menu_render): no files of our own in romfs,
  * so it is written to the save data once it is mounted and found there as gfx/ui/main menu/isaaclua_menu.anm2
  * (modfs_set_menu_anm2), where its "GameMenu.png" is the game's own sheet */
+/* "ModsPaper" layers 8..: each letter of the heading whole, then bits of blank paper over the heading's underline
+ * beside its foot (the letters cut above the underline had flat bottoms: Egor 2026-12-22) */
 static const char kMenuAnm2[] =
     "<AnimatedActor>\n"
-    "<Info CreatedBy=\"isaaclua: MODS put together from letters of the game's own entries (M = W upside down, D = I + half an O), and the cursor\" Fps=\"30\" Version=\"1\"/>\n"
-    "<Content><Spritesheets><Spritesheet Path=\"GameMenu.png\" Id=\"0\"/></Spritesheets><Layers>\n"
+    "<Info CreatedBy=\"isaaclua: MODS put together from letters of the game's own entries (M = W upside down, D = I + half an O), the cursor, the REP+ style MODS paper (the game's SeedWidget.png paper, the MODS heading of ModsMenu.png) and DAILY RUN (Menu_DailyRun.png)\" Fps=\"30\" Version=\"1\"/>\n"
+    "<Content><Spritesheets><Spritesheet Path=\"GameMenu.png\" Id=\"0\"/><Spritesheet Path=\"SeedWidget.png\" Id=\"1\"/><Spritesheet Path=\"ModsMenu.png\" Id=\"2\"/><Spritesheet Path=\"Menu_DailyRun.png\" Id=\"3\"/></Spritesheets><Layers>\n"
     "<Layer Name=\"L0\" Id=\"0\" SpritesheetId=\"0\"/>\n"
     "<Layer Name=\"L1\" Id=\"1\" SpritesheetId=\"0\"/>\n"
     "<Layer Name=\"L2\" Id=\"2\" SpritesheetId=\"0\"/>\n"
     "<Layer Name=\"L3\" Id=\"3\" SpritesheetId=\"0\"/>\n"
     "<Layer Name=\"L4\" Id=\"4\" SpritesheetId=\"0\"/>\n"
+    "<Layer Name=\"Paper\" Id=\"5\" SpritesheetId=\"1\"/>\n"
+    "<Layer Name=\"Blank\" Id=\"6\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"Daily\" Id=\"7\" SpritesheetId=\"3\"/>\n"
+    "<Layer Name=\"H8\" Id=\"8\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H9\" Id=\"9\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H10\" Id=\"10\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H11\" Id=\"11\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H12\" Id=\"12\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H13\" Id=\"13\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H14\" Id=\"14\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H15\" Id=\"15\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H16\" Id=\"16\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H17\" Id=\"17\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H18\" Id=\"18\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H19\" Id=\"19\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H20\" Id=\"20\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H21\" Id=\"21\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H22\" Id=\"22\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H23\" Id=\"23\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H24\" Id=\"24\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H25\" Id=\"25\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H26\" Id=\"26\" SpritesheetId=\"2\"/>\n"
+    "<Layer Name=\"H27\" Id=\"27\" SpritesheetId=\"2\"/>\n"
     "</Layers><Nulls/><Events/></Content>\n"
     "<Animations DefaultAnimation=\"Mods\">\n"
     "<Animation Name=\"Mods\" FrameNum=\"1\" Loop=\"true\"><RootAnimation><Frame XPosition=\"0\" YPosition=\"0\" XScale=\"100\" YScale=\"100\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"0\" Interpolated=\"false\"/></RootAnimation><LayerAnimations>\n"
@@ -2000,6 +2721,33 @@ static const char kMenuAnm2[] =
     "</LayerAnimations><NullAnimations/><Triggers/></Animation>\n"
     "<Animation Name=\"Cursor\" FrameNum=\"1\" Loop=\"true\"><RootAnimation><Frame XPosition=\"0\" YPosition=\"0\" XScale=\"100\" YScale=\"100\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"0\" Interpolated=\"false\"/></RootAnimation><LayerAnimations>\n"
     "<LayerAnimation LayerId=\"0\" Visible=\"true\"><Frame XPosition=\"0\" YPosition=\"0\" XPivot=\"16\" YPivot=\"16\" XCrop=\"0\" YCrop=\"304\" Width=\"32\" Height=\"32\" XScale=\"100\" YScale=\"100\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"0\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "</LayerAnimations><NullAnimations/><Triggers/></Animation>\n"
+    "<Animation Name=\"ModsPaper\" FrameNum=\"1\" Loop=\"true\"><RootAnimation><Frame XPosition=\"0\" YPosition=\"0\" XScale=\"100\" YScale=\"100\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"0\" Interpolated=\"false\"/></RootAnimation><LayerAnimations>\n"
+    "<LayerAnimation LayerId=\"5\" Visible=\"true\"><Frame XPosition=\"334\" YPosition=\"136\" XPivot=\"0\" YPivot=\"0\" XCrop=\"0\" YCrop=\"2\" Width=\"143\" Height=\"82\" XScale=\"100\" YScale=\"100\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"0\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"6\" Visible=\"true\"><Frame XPosition=\"434\" YPosition=\"187\" XPivot=\"20\" YPivot=\"15\" XCrop=\"40\" YCrop=\"60\" Width=\"40\" Height=\"30\" XScale=\"100\" YScale=\"100\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"11\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"8\" Visible=\"true\"><Frame XPosition=\"396\" YPosition=\"173.5\" XPivot=\"9.5\" YPivot=\"9\" XCrop=\"91\" YCrop=\"12\" Width=\"19\" Height=\"18\" XScale=\"117\" YScale=\"130\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"9\" Visible=\"true\"><Frame XPosition=\"386.14\" YPosition=\"182.75\" XPivot=\"1.5\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"3\" Height=\"1\" XScale=\"117\" YScale=\"130\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"10\" Visible=\"true\"><Frame XPosition=\"396.66\" YPosition=\"183.3\" XPivot=\"3.5\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"7\" Height=\"1\" XScale=\"117\" YScale=\"130\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"11\" Visible=\"true\"><Frame XPosition=\"405.39\" YPosition=\"184.41\" XPivot=\"1\" YPivot=\"1\" XCrop=\"40\" YCrop=\"60\" Width=\"2\" Height=\"2\" XScale=\"117\" YScale=\"130\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"12\" Visible=\"true\"><Frame XPosition=\"386.66\" YPosition=\"184.08\" XPivot=\"2\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"4\" Height=\"1\" XScale=\"117\" YScale=\"130\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"13\" Visible=\"true\"><Frame XPosition=\"396.59\" YPosition=\"184.6\" XPivot=\"4.5\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"9\" Height=\"1\" XScale=\"117\" YScale=\"130\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"14\" Visible=\"true\"><Frame XPosition=\"414\" YPosition=\"176.5\" XPivot=\"7.5\" YPivot=\"7.5\" XCrop=\"109\" YCrop=\"15\" Width=\"15\" Height=\"15\" XScale=\"108\" YScale=\"110\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"5\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"15\" Visible=\"true\"><Frame XPosition=\"408.05\" YPosition=\"182.6\" XPivot=\"2.5\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"5\" Height=\"1\" XScale=\"108\" YScale=\"110\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"5\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"16\" Visible=\"true\"><Frame XPosition=\"419.34\" YPosition=\"183.59\" XPivot=\"2\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"4\" Height=\"1\" XScale=\"108\" YScale=\"110\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"5\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"17\" Visible=\"true\"><Frame XPosition=\"413.33\" YPosition=\"184.17\" XPivot=\"7.5\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"15\" Height=\"1\" XScale=\"108\" YScale=\"110\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"5\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"18\" Visible=\"true\"><Frame XPosition=\"431.8\" YPosition=\"179.5\" XPivot=\"7\" YPivot=\"9.5\" XCrop=\"124\" YCrop=\"13\" Width=\"14\" Height=\"19\" XScale=\"112\" YScale=\"127\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"19\" Visible=\"true\"><Frame XPosition=\"424.69\" YPosition=\"186.76\" XPivot=\"1\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"2\" Height=\"1\" XScale=\"112\" YScale=\"127\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"20\" Visible=\"true\"><Frame XPosition=\"436.99\" YPosition=\"187.4\" XPivot=\"2\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"4\" Height=\"1\" XScale=\"112\" YScale=\"127\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"21\" Visible=\"true\"><Frame XPosition=\"425.15\" YPosition=\"188.69\" XPivot=\"1.5\" YPivot=\"1\" XCrop=\"40\" YCrop=\"60\" Width=\"3\" Height=\"2\" XScale=\"112\" YScale=\"127\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"22\" Visible=\"true\"><Frame XPosition=\"435.81\" YPosition=\"188.61\" XPivot=\"3\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"6\" Height=\"1\" XScale=\"112\" YScale=\"127\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"23\" Visible=\"true\"><Frame XPosition=\"434.62\" YPosition=\"189.82\" XPivot=\"4\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"8\" Height=\"1\" XScale=\"112\" YScale=\"127\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"24\" Visible=\"true\"><Frame XPosition=\"431.2\" YPosition=\"190.91\" XPivot=\"7\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"14\" Height=\"1\" XScale=\"112\" YScale=\"127\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"3\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"25\" Visible=\"true\"><Frame XPosition=\"448.3\" YPosition=\"182.5\" XPivot=\"6.5\" YPivot=\"9\" XCrop=\"139\" YCrop=\"11\" Width=\"13\" Height=\"18\" XScale=\"117\" YScale=\"130\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"5\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"26\" Visible=\"true\"><Frame XPosition=\"441.51\" YPosition=\"193\" XPivot=\"1.5\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"3\" Height=\"1\" XScale=\"117\" YScale=\"130\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"5\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "<LayerAnimation LayerId=\"27\" Visible=\"true\"><Frame XPosition=\"451.42\" YPosition=\"193.86\" XPivot=\"3\" YPivot=\"0.5\" XCrop=\"40\" YCrop=\"60\" Width=\"6\" Height=\"1\" XScale=\"117\" YScale=\"130\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"5\" Interpolated=\"false\"/></LayerAnimation>\n"
+    "</LayerAnimations><NullAnimations/><Triggers/></Animation>\n"
+    "<Animation Name=\"Daily\" FrameNum=\"1\" Loop=\"true\"><RootAnimation><Frame XPosition=\"0\" YPosition=\"0\" XScale=\"100\" YScale=\"100\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"0\" Interpolated=\"false\"/></RootAnimation><LayerAnimations>\n"
+    "<LayerAnimation LayerId=\"7\" Visible=\"true\"><Frame XPosition=\"0\" YPosition=\"0\" XPivot=\"0\" YPivot=\"0\" XCrop=\"128\" YCrop=\"224\" Width=\"128\" Height=\"32\" XScale=\"100\" YScale=\"100\" Delay=\"1\" Visible=\"true\" RedTint=\"255\" GreenTint=\"255\" BlueTint=\"255\" AlphaTint=\"255\" RedOffset=\"0\" GreenOffset=\"0\" BlueOffset=\"0\" Rotation=\"0\" Interpolated=\"false\"/></LayerAnimation>\n"
     "</LayerAnimations><NullAnimations/><Triggers/></Animation>\n"
     "</Animations>\n"
     "</AnimatedActor>\n";
@@ -2106,6 +2854,21 @@ static void mods_render(void) {
     s_render_button_icon(mgr, *(int *)(mm + kMM_Controller), kActModsToggle, 0, at, true);
 }
 
+/* The daily menu asks to reconnect ("CONNECTION LOST!") with a prompt that MenuManager::Render draws in every menu. B leaves for
+ * the main menu without closing it (MenuManager::SetState and Menu_DailyChallenge::Reset do not look at it), and its Update no
+ * longer runs: the paper stayed behind the main menu (HW 2026-12-25). */
+#define kMM_Daily 0x817f0        /* Menu_DailyChallenge (0x3fe3ec) */
+#define kMenuDaily_Prompt 0xa0b98 /* GenericPrompt (0x40c220) */
+static void daily_prompt_close(void *mm) {
+    static bool (*active)(const void *);
+    static void (*remove)(void *);
+    if (!active) active = (bool (*)(const void *))api_sym("_ZNK15IsaacRepentance13GenericPrompt8IsActiveEv");
+    if (!remove) remove = (void (*)(void *))api_sym("_ZN15IsaacRepentance13GenericPrompt6RemoveEv");
+    void *prompt = (u8 *)mm + kMM_Daily + kMenuDaily_Prompt;
+    if (active && remove && active(prompt)) remove(prompt);
+}
+/* src/onlinemenu.inc: the menus behind ONLINE */
+static bool net_lobby_update(bool main_menu), net_lobby_call(int pressed), net_menu_at(float *dx);
 static void hk_mm_update(void *mm) {
     u8 **e, **b = mod_entries(&e);
     if (!s_mods_menu && b && b < e && s_mods_ctor && s_mods_init) {
@@ -2119,7 +2882,14 @@ static void hk_mm_update(void *mm) {
         }
     }
     if (s_mods_menu) mods_off_apply();
+    if (net_lobby_update(*(int *)((u8 *)mm + kMM_State) == kMenuStateGame)) {  // the online menu is open: the game's stand still
+#ifdef ISAACLUA_DEBUG
+        isaaclua_remote_tick(false);  // no pad reads by the game, which call it elsewhere
+#endif
+        return;
+    }
     s_mm_update(mm);
+    if (*(int *)((u8 *)mm + kMM_State) != kMenuStateDaily) daily_prompt_close(mm);
     static bool was_in_mods;
     bool just_opened = !was_in_mods;  // the X that opened it from the main menu is still "triggered" now
     was_in_mods = s_mods_menu && *(int *)((u8 *)mm + kMM_State) == kMenuStateMods;
@@ -2144,24 +2914,39 @@ static void hk_mm_update(void *mm) {
 static void hk_cc_render(void *menu) {  // the last menu MenuManager::Render draws: ours goes after it
     s_cc_render(menu);
     if (s_mods_menu && s_mods_render) mods_render();
+    if (s_g_menu_manager && *s_g_menu_manager && *(int *)((u8 *)*s_g_menu_manager + kMM_State) == kMenuStateGame) {
+        bool was = g_in_render;
+        g_in_render = true;  // text may be drawn
+        net_lobby_call(-1);
+        g_in_render = was;
+    }
 }
-/* Repentance+ main menu (while repplus.lua's _isaaclua_mods_widget draws the MODS paper, i.e. the mod is on):
+/* Repentance+ main menu (while _isaaclua_mods_widget draws the MODS paper: repplus.lua's with the mod on, api.lua's
+ * from the game's own art without it, Egor 2026-12-21):
  * as in REP+'s GameMenu.anm2 the daily run paper is gone (REP+ has it under ONLINE in the list) and X, the
  * toggle action, opens the Mods menu from the MODS paper; our extra list entry under OPTIONS becomes
- * DAILY RUN (REP+'s ONLINE cannot work here). Without the mod: the game's daily paper on X, MODS in the list. */
+ * ONLINE (src/netlobby.lua: DAILY RUN is in there; Egor 2026-12-25), or DAILY RUN itself without that art. Without the mod: the game's daily paper on X, MODS in the list. */
 #define kMenuGame_LayerDaily 7  /* DailyPaper, DailyText, DailyTab: visible while the daily run can be played */
-#define kDailyCursorDy (-6.0f)  /* the cursor on DAILY RUN: CHALLENGES' row (y 103) less 6 */
 #define kDailyTextX 244.0f      /* DAILY RUN where CHALLENGES was (Item3 at 185,103): centre, top of the text */
-#define kDailyTextY 123.0f      /* HW: the text sits ~20 below its box top, as MODS did */
+#define kDailyTextY 113.0f      /* HW: the text sits ~20 below its box top, as MODS did */
 #define kDailyScale 1.0f
-#define kDailyItemX 186.0f      /* top left of the drawn DAILY RUN (128x32), in CHALLENGES' row (Item3 185,103 128x48) */
-#define kDailyItemY 104.0f
-enum { kMenuStateDaily = 4 };
+#define kDailyItemX 184.0f      /* top left of the drawn DAILY RUN (128x32); ONLINE is placed from it (netlobby_art.lua) */
+#define kDailyItemY 94.0f
 static bool s_mods_widget, s_in_game_menu_render, s_daily_avail;
+static bool s_online_item;    // that row is ONLINE: it opens src/netlobby.lua's menus
+static bool s_net_lobby_ask;  // it was picked
 static bool (*s_render_icon)(void *, int, int, int, Vec2Arg, bool);
 static bool hk_render_icon(void *mgr, int ctrl, int action, int idx, Vec2Arg at, bool any) {
     if (s_in_game_menu_render && s_mods_widget && action == kActModsToggle) return true;  // daily paper's "press X"
     return s_render_icon(mgr, ctrl, action, idx, at, any);
+}
+/* CONTINUE is greyed out without a saved run (Manager+0x2b688) or a finished one to repeat (+0x2b689): the game steps over that row and
+ * puts the cursor back from it (Menu_Game::Update 0x40d960, 0x40da18), so our own up/down skip it too, or DOWN never leaves NEW RUN. */
+static int menu_next_row(int row, int step) {
+    const u8 *m = manager_ptr();
+    row = (row + step + 6) % 6;
+    if (row == 1 && m && !m[0x2b688] && !m[0x2b689]) row = (row + step + 6) % 6;
+    return row;
 }
 static void hk_game_menu_update(void *menu) {
     int *cursor = (int *)((u8 *)menu + kMenuGame_Cursor);
@@ -2191,13 +2976,16 @@ static void hk_game_menu_update(void *menu) {
         } else held = 0;
         int row = s_mods_item ? 2 : *cursor < 2 ? *cursor : *cursor + 1;
         if (step) {
-            row = (row + step + 6) % 6;
+            row = menu_next_row(row, step);
             menu_sound(282);
         }
         s_mods_item = row == 2;
         *cursor = row < 2 ? row : row == 2 ? 2 : row - 1;
         if (s_mods_item) {
-            if (triggered(kActConfirm) && s_daily_avail) {
+            if (triggered(kActConfirm) && s_online_item) {
+                menu_sound(283);
+                s_net_lobby_ask = true;
+            } else if (triggered(kActConfirm) && s_daily_avail) {
                 menu_sound(283);
                 if (s_menu_set_state && s_g_menu_manager) s_menu_set_state(*s_g_menu_manager, kMenuStateDaily);
             }
@@ -2223,7 +3011,7 @@ static void hk_game_menu_update(void *menu) {
     } else held = 0;
     int row = s_mods_item ? kModsRow : *cursor < kModsRow ? *cursor : *cursor + 1;
     if (step) {
-        row = (row + step + 6) % 6;
+        row = menu_next_row(row, step);
         menu_sound(282);
     }
     s_mods_item = row == kModsRow;
@@ -2272,7 +3060,7 @@ static bool menu_item(const char *anim, float x, float y) {
     lua_settop(L, top);
     return drawn;
 }
-static void hk_game_menu_render(void *menu) {
+static void game_menu_render(void *menu) {
     u8 *mm = s_g_menu_manager ? (u8 *)*s_g_menu_manager : NULL;
     /* the game's cursor (layer 6, on OPTIONS) is moved down to MODS while that is picked; +72/+76 is the
      * layer's offset, which Menu_Game itself shifts for narrow screens */
@@ -2286,7 +3074,6 @@ static void hk_game_menu_render(void *menu) {
         shift[0] = *(float *)(cur + 72), shift[1] = *(float *)(cur + 76);
         if (s_menu_spr_ok) cur[0x7c] = 0;
         else {  // the font fallback: the game's cursor (on its frame for its row) moved to PC's place
-            static const float kSwCursor[5][2] = {{169, 72}, {172, 102}, {174, 138}, {180, 169}, {186, 206}};
             int row = s_mods_item ? kModsRow : cur_row < kModsRow ? cur_row : cur_row + 1, g = s_mods_item ? 3 : cur_row;
             if (row >= 0 && row < 6 && g >= 0 && g < 5)
                 *(float *)(cur + 72) += kPcCursor[row][0] - kSwCursor[g][0], *(float *)(cur + 76) += kPcCursor[row][1] - kSwCursor[g][1];
@@ -2297,17 +3084,19 @@ static void hk_game_menu_render(void *menu) {
         u8 *l = s_anm_get_layer((u8 *)menu + kMenuGame_Anm, 1 + i);
         if (l) ny[i] = (float *)(l + 72), ny[i][0] += kPcItemD[i][0], ny[i][1] += kPcItemD[i][1];
     }
-    /* REP+: the rows below CONTINUE close up to make room for DAILY RUN and keep OPTIONS on the paper
-     * (HW photo: a whole row down put OPTIONS under it); the cursor goes with its row */
-    static const float kRowDy[3] = {24.0f, 18.0f, 13.0f};  // CHALLENGES, STATS, OPTIONS (layers 3-5)
-    static const float kRowDx[3] = {5.0f, 5.0f, 3.0f};     // keep the list's slant below DAILY RUN (HW photo)
-    float *iy[4] = {NULL, NULL, NULL, NULL}, idy[4] = {0, 0, 0, 0}, idx[4] = {0, 0, 0, 0};
-    int cur_idx = cur_row;
-    for (int i = 0; rep && s_anm_get_layer && i < 4; i++) {
-        float dy = i < 3 ? kRowDy[i] : s_mods_item ? kDailyCursorDy : cur_idx >= 2 && cur_idx <= 4 ? kRowDy[cur_idx - 2] : 0;
-        u8 *l = dy != 0 ? s_anm_get_layer((u8 *)menu + kMenuGame_Anm, 3 + i) : NULL;
-        float dx = i < 3 ? kRowDx[i] : s_mods_item ? 0 : cur_idx >= 2 && cur_idx <= 4 ? kRowDx[cur_idx - 2] : 0;
-        if (l) iy[i] = (float *)(l + 76), idy[i] = dy, idx[i] = dx, iy[i][0] += dy, iy[i][-1] += dx;
+    /* REP+: the rows (layers 1-5) and the cursor (layer 6) where its GameMenu.anm2 has them, with ONLINE as the third row */
+    static const float kRepItemD[5][2] = {{-2, -5}, {-3, -9}, {0, 13}, {1, 10}, {0, 5}};  // REP+'s places less Switch's
+    float *ip[6] = {NULL, NULL, NULL, NULL, NULL, NULL}, id[6][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}};
+    for (int i = 0; rep && s_anm_get_layer && i < 6; i++) {
+        u8 *l = s_anm_get_layer((u8 *)menu + kMenuGame_Anm, 1 + i);
+        if (!l) continue;
+        if (i < 5) id[i][0] = kRepItemD[i][0], id[i][1] = kRepItemD[i][1];
+        else {
+            int row = s_mods_item ? 2 : cur_row < 2 ? cur_row : cur_row + 1;
+            if (cur_row < 0 || cur_row > 4) continue;
+            id[i][0] = kPcCursor[row][0] - kSwCursor[cur_row][0], id[i][1] = kPcCursor[row][1] - kSwCursor[cur_row][1];
+        }
+        ip[i] = (float *)(l + 72), ip[i][0] += id[i][0], ip[i][1] += id[i][1];
     }
     u8 *dl[3] = {NULL, NULL, NULL}, dv[3] = {0, 0, 0};
     if (s_anm_get_layer) {
@@ -2322,8 +3111,8 @@ static void hk_game_menu_render(void *menu) {
     s_in_game_menu_render = false;
     for (int i = 0; i < 3; i++)
         if (dl[i]) dl[i][0x7c] = dv[i];
-    for (int i = 0; i < 4; i++)
-        if (iy[i]) iy[i][0] -= idy[i], iy[i][-1] -= idx[i];
+    for (int i = 0; i < 6; i++)
+        if (ip[i]) ip[i][0] -= id[i][0], ip[i][1] -= id[i][1];
     if (cur) cur[0x7c] = cur_vis, *(float *)(cur + 72) = shift[0], *(float *)(cur + 76) = shift[1];
     for (int i = 0; i < 5; i++)
         if (ny[i]) ny[i][0] -= kPcItemD[i][0], ny[i][1] -= kPcItemD[i][1];
@@ -2342,7 +3131,8 @@ static void hk_game_menu_render(void *menu) {
         if (lua_isfunction(L, -1)) {
             lua_pushnumber(L, cam[0] + pos[0] + kDailyItemX), lua_pushnumber(L, cam[1] + pos[1] + kDailyItemY);
             lua_pushboolean(L, s_daily_avail);
-            drawn = lua_pcall(L, 3, 1, 0) == LUA_OK && lua_toboolean(L, -1);
+            drawn = lua_pcall(L, 3, 2, 0) == LUA_OK && lua_toboolean(L, -2);
+            s_online_item = drawn && lua_toboolean(L, -1);
         }
         lua_settop(L, top);
         if (drawn) return;
@@ -2365,6 +3155,50 @@ static void hk_game_menu_render(void *menu) {
         x += scale * (float)G.string_width_utf8(font, ch);
     }
 }
+static void hk_game_menu_render(void *menu) {
+    float dx, *x = (float *)((u8 *)menu + kMenu_Pos), was = *x;
+    if (!net_menu_at(&dx)) return;  // the online menu is in the papers' place
+    *x += dx;
+    game_menu_render(menu);
+    *x = was;
+}
+#include "onlinemenu.inc"
+
+/* The Delirium mark on the completion sheet is the sheet itself: layer 0 (Paper) of completion_widget.anm2 shows clean,
+ * stained or hard mode paper. 1.7.9b's file has 6 frames, 3 for normal and 3 for tainted characters, and
+ * CompletionWidget::Update (0x3bab0) shows frame mark + 3 for a tainted one. Repentance+'s file has 10, with two frames
+ * of its online marks after each three, so the tainted sheets start at 5: a mod with that file (unintrusive pause menu,
+ * Cooler Completion Marks) showed a tainted character's hard mode mark (2 + 3) as the clean sheet. */
+#define kWidget_Anm 8
+#define kAnimData_Layers 0x18      /* AnimationLayer[], 0x18 bytes each, frame count at +0x10 (0x8388) */
+#define kAnimData_LayerCount 0x20
+#define kAnimData_LayerMap 0x4c    /* s32[], layer id -> index */
+static VoidFn s_widget_update;
+static int (*s_anm_layer_frame)(void *, int);
+static int paper_frames(const u8 *anm) {
+    const u8 *cur = *(const u8 *const *)(anm + kAnm_CurData);
+    if (!cur) return 0;
+    s32 i = *(const s32 *)(cur + kAnimData_LayerMap);
+    if (i < 0 || i >= *(const s32 *)(cur + kAnimData_LayerCount)) return 0;
+    const u8 *layers = *(const u8 *const *)(cur + kAnimData_Layers);
+    return layers ? *(const s32 *)(layers + (size_t)i * 0x18 + 0x10) : 0;
+}
+static void hk_widget_update(void *w) {
+    s_widget_update(w);
+    int type = *(const int *)w;
+    if (type < 21 || type > 40) return;  // PLAYER_ISAAC_B .. PLAYER_THESOUL_B, as the game asks
+    u8 *anm = (u8 *)w + kWidget_Anm;
+    if (paper_frames(anm) != 10) return;
+    int f = s_anm_layer_frame(anm, 0);
+    if (f >= 3 && f <= 5) s_anm_set_layer_frame(anm, 0, f + 2);
+}
+static void install_widget(const ModView *v) {
+    s_anm_layer_frame = (int (*)(void *, int))api_sym("_ZN15IsaacRepentance4ANM213GetLayerFrameEi");
+    s_anm_set_layer_frame = (void (*)(void *, int, int))api_sym("_ZN15IsaacRepentance4ANM213SetLayerFrameEii");
+    if (s_anm_layer_frame && s_anm_set_layer_frame)
+        s_widget_update = (VoidFn)hook_got(v, "_ZN15IsaacRepentance16CompletionWidget6UpdateEv", (void *)hk_widget_update);
+}
+
 static void install_mods_menu(const ModView *v) {
     s_mods_ctor = (VoidFn)api_sym("_ZN15IsaacRepentance9Menu_ModsC1Ev");
     s_mods_init = (InitAtFn)api_sym("_ZN15IsaacRepentance9Menu_Mods4InitERKN4KAGE4Math7Vector2E");
@@ -2398,14 +3232,35 @@ static void install_late_hooks(void) {
     done = true;
     s_hud_render = (VoidFn)hook_got(s_rep_for_late, "_ZN15IsaacRepentance3HUD6RenderEv", (void *)hk_hud_render);
     if (!s_hud_render) overlay_add("HUD::Render hook missing: no POST_RENDER", OVERLAY_WARN);
+    s_game_render = (VoidFn)hook_got(s_rep_for_late, "_ZN15IsaacRepentance4Game6RenderEv", (void *)hk_game_render);
+    if (s_game_render) {  // it takes a target left on the stack off again
+        s_transition_is_rendering = (bool (*)(const void *))hook_got(
+            s_rep_for_late, "_ZNK15IsaacRepentance14RoomTransition11IsRenderingEv", (void *)hk_transition_is_rendering);
+        s_leaderboard_render = (VoidFn)hook_got(s_rep_for_late, "_ZN15IsaacRepentance11Leaderboard6RenderEv", (void *)hk_leaderboard_render);
+        shader_hooked(s_transition_is_rendering && s_leaderboard_render);
+    }
+    s_room_render = (VoidFn)hook_got(s_rep_for_late, "_ZN15IsaacRepentance4Room6RenderEv", (void *)hk_room_render);
+    s_transition_render = (VoidFn)hook_got(s_rep_for_late, "_ZN15IsaacRepentance14RoomTransition6RenderEv", (void *)hk_transition_render);
+    if (s_present_no_swap && s_gfx_mgr)
+        s_push_target = (void (*)(void))hook_got(s_rep_for_late, "_ZN15IsaacRepentance16PushRenderTargetEv", (void *)hk_push_target);
 }
 
+static bool console_pause(void) {  // as on PC, where Game::Update is skipped while the console is open
+    if (!kb_console_open()) return false;
+    kb_end_update();
+    syskb_update();
+    return true;
+}
 static void hk_game_update(void *game) {
     if (s_defer_lua) lua_load_deferred();
     game_start_events();
+    if (rp_frozen()) return;  // REP+ "REVIVE PLAYER" screen: the game stands still
+    if (console_pause()) return;
     s_game_update(game);
     g_engine_ready = true;
     install_late_hooks();
+    shader_update();
+    env_guard();
     game_tick();
 }
 
@@ -2515,7 +3370,8 @@ enum { VT_PLAYER, VT_NPC, VT_PICKUP, VT_TEAR, VT_FAMILIAR, VT_EFFECT, VT_PLAYER_
        VT_DMG_ENTITY, VT_DMG_PLAYER, VT_DMG_NPC, VT_DMG_FAMILIAR, VT_DMG_PICKUP, VT_DMG_SLOT, VT_NPC_INIT, VT_NPC_RENDER,
        VT_LASER_INIT, VT_LASER_UPDATE, VT_LASER_RENDER, VT_KNIFE_INIT, VT_KNIFE_UPDATE, VT_KNIFE_RENDER,
        VT_ENTITY_KILL, VT_FAMILIAR_INIT, VT_COLL_FAMILIAR, VT_COLL_NPC, VT_COLL_PLAYER, VT_COLL_TEAR, VT_COLL_PROJ,
-       VT_COLL_KNIFE, VT_COLL_BOMB, VT_CLEAR_REFS, VT_CLEAR_REFS_PICKUP, VT_FAMILIAR_RENDER, VT_COUNT };
+       VT_COLL_KNIFE, VT_COLL_BOMB, VT_CLEAR_REFS, VT_CLEAR_REFS_PICKUP, VT_FAMILIAR_RENDER, VT_DOOR_RENDER,
+       VT_IMAGE_PCX, VT_SLOT_INIT, VT_COUNT };
 static VtHook s_vt[VT_COUNT];
 
 static void hk_player_update(void *e) {
@@ -2543,17 +3399,42 @@ static void hk_npc_update(void *e) {
     s_vt[VT_NPC].orig(e);
     run(MC_NPC_UPDATE, true, ENT_I32(e, kEnt_Type), (u8 *)e, 0, 0);
 }
+static void *s_pickup_updating;  // for the price hooks of repplus_hooks.inc
 static void hk_pickup_update(void *e) {
+    s_pickup_updating = e;
     s_vt[VT_PICKUP].orig(e);
+    s_pickup_updating = NULL;
     run(MC_POST_PICKUP_UPDATE, true, ENT_I32(e, kEnt_Variant), (u8 *)e, 0, 0);
 }
 static void hk_tear_update(void *e) {
     s_vt[VT_TEAR].orig(e);
     run(MC_POST_TEAR_UPDATE, true, ENT_I32(e, kEnt_Variant), (u8 *)e, 0, 0);
 }
+/* FAMILIAR_UPDATE where PC runs it: inside Entity_Familiar::Update (PC 0x604a5c), after the orbit angle step and
+ * before GetClearDamageFrame / GetMultiplier, the movement and the base Entity::Update (position += velocity): a
+ * Velocity or Position a mod sets there is used in the same frame. Switch Update reaches that point at its
+ * GetClearDamageFrame PLT call (0xbdc60, returns to 0xbdc64), hooked through the GOT. A familiar whose Update does
+ * not get there (an early return) still gets its callback after Update, as before. */
+static void *s_fam_updating;  // the familiar in Entity_Familiar::Update, until its callback ran
+static void familiar_update_mid(void *fam) {
+    if (!fam || fam != s_fam_updating) return;
+    s_fam_updating = NULL;
+    run(MC_FAMILIAR_UPDATE, true, ENT_I32(fam, kEnt_Variant), (u8 *)fam, 0, 0);
+}
+typedef int (*FamIntFn)(void *);
+static FamIntFn s_clear_damage_frame;
+enum { kOff_FamUpdateClearDamageRet = 0xbdc64 };
+static int hk_clear_damage_frame(void *fam) {
+    if ((uintptr_t)__builtin_return_address(0) == s_rep.base + kOff_FamUpdateClearDamageRet) familiar_update_mid(fam);
+    return s_clear_damage_frame(fam);
+}
 static void hk_familiar_update(void *e) {
+    void *outer = s_fam_updating;
+    s_fam_updating = e;
     s_vt[VT_FAMILIAR].orig(e);
-    run(MC_FAMILIAR_UPDATE, true, ENT_I32(e, kEnt_Variant), (u8 *)e, 0, 0);
+    bool ran = s_fam_updating != e;
+    s_fam_updating = outer;
+    if (!ran) run(MC_FAMILIAR_UPDATE, true, ENT_I32(e, kEnt_Variant), (u8 *)e, 0, 0);
 }
 static void hk_effect_update(void *e) {
     s_vt[VT_EFFECT].orig(e);
@@ -2585,6 +3466,11 @@ static void hk_effect_init(void *e, int type, u32 variant, u32 subtype, u32 seed
     ((InitFn)s_vt[VT_EFFECT_INIT].orig)(e, type, variant, subtype, seed);
     run_init(MC_POST_EFFECT_INIT, ENT_I32(e, kEnt_Variant), (u8 *)e);
 }
+static void rp_slot_init(u8 *e);  // repplus_hooks.inc
+static void hk_slot_init(void *e, int type, u32 variant, u32 subtype, u32 seed) {
+    ((InitFn)s_vt[VT_SLOT_INIT].orig)(e, type, variant, subtype, seed);
+    rp_slot_init(e);
+}
 
 /* Entity::Render(const Vector2 &offset): POST_*_RENDER(entity, offset) after the entity is drawn */
 typedef void (*RenderFn)(void *, const Vector2 *);
@@ -2606,17 +3492,70 @@ static void hk_npc_init(void *e, int type, u32 variant, u32 subtype, u32 seed) {
     ((InitFn)s_vt[VT_NPC_INIT].orig)(e, type, variant, subtype, seed);
     run_init(MC_POST_NPC_INIT, ENT_I32(e, kEnt_Type), (u8 *)e);
 }
-static void hk_npc_render(void *e, const Vector2 *off) {
-    ((RenderFn)s_vt[VT_NPC_RENDER].orig)(e, off);
+/* POST_NPC_RENDER where PC runs it (0x6a9f8b, inside Entity_NPC::Render 0x6a8d50): after the body, cords, chains and
+ * the carried entity, before the status effect icon, the health bar and the layers drawn on top; the offset is the
+ * function's own copy (moved by a carrying NPC). Switch Entity_NPC::Render (0x120f50, that point is 0x121b40) has no
+ * call of its own there, the next ones are ANM2::IsPlaying (status effect icon, only with one: returns to 0x121c00)
+ * and PlayerManager::FirstCollectibleOwner(Spider Mod) (returns to 0x121e18). In the passes that skip both (water
+ * reflections) the callback runs after the function. The two early returns draw nothing and run no callback on PC. */
+static void *s_npc_rendering;  // the NPC in Entity_NPC::Render, until its callback ran
+enum { kOff_NpcRenderIconRet = 0x121c00, kOff_NpcRenderBarRet = 0x121e18 };
+static void npc_render_callback(void *e, const Vector2 *off) {
+    bool outer = g_in_entity_render;
     g_in_entity_render = true;
     run_args(MC_POST_NPC_RENDER, true, ENT_I32(e, kEnt_Type), "ev", (u8 *)e, off);
-    g_in_entity_render = false;
+    g_in_entity_render = outer;
+}
+/* npc = the caller's x19, fp = its x29: the offset is at fp - 0x50 */
+HIDDEN __attribute__((used)) void npc_render_mid(void *npc, const u8 *fp) {
+    if (!npc || npc != s_npc_rendering) return;
+    s_npc_rendering = NULL;
+    Vector2 off;
+    memcpy(&off, fp - 0x50, sizeof off);
+    npc_render_callback(npc, &off);
+}
+#ifndef ISAACLUA_HOST_TEST
+/* the shims leave x30 and the callee-saved registers as they are: the REP+ hooks below them look at both */
+void npc_hk_is_playing(void);
+void npc_hk_first_coll(void);
+static __attribute__((used)) uintptr_t s_npc_icon_site = (uintptr_t)-1, s_npc_bar_site = (uintptr_t)-1;
+static __attribute__((used)) void *s_npc_is_playing_prev, *s_npc_first_coll_prev;
+#define NPC_MID_SHIM(name, site, prev)                                                      \
+    ".hidden " name "\n.type " name ",%function\n" name ":\n"                               \
+    "adrp x16, " site "\nldr x16, [x16, :lo12:" site "]\ncmp x16, x30\nb.eq 1f\n"           \
+    "0:\nadrp x16, " prev "\nldr x16, [x16, :lo12:" prev "]\nbr x16\n"                      \
+    "1:\nstp x29, x30, [sp, #-48]!\nstp x0, x1, [sp, #16]\nstp x2, x3, [sp, #32]\n"         \
+    "mov x1, x29\nmov x29, sp\nmov x0, x19\nbl npc_render_mid\n"                            \
+    "ldp x0, x1, [sp, #16]\nldp x2, x3, [sp, #32]\nldp x29, x30, [sp], #48\nb 0b\n"
+__asm__(".text\n.p2align 2\n"
+        NPC_MID_SHIM("npc_hk_is_playing", "s_npc_icon_site", "s_npc_is_playing_prev")
+        NPC_MID_SHIM("npc_hk_first_coll", "s_npc_bar_site", "s_npc_first_coll_prev"));
+#endif
+static bool npc_draws_nothing(const void *e) {
+    int type = ENT_I32(e, kEnt_Type);
+    if (type == 965) return ENT_I32(e, kEnt_Variant) == 0 && *(void *const *)((const u8 *)e + 0x398);  // 0x120f94
+    return type == 273 && ENT_I32(e, 0xb70) == 9 &&                                                       // 0x1212b4
+           (!((const u8 *)e)[0x1c1] || !((const u8 *)e)[0x1c2]);
+}
+static void hk_npc_render(void *e, const Vector2 *off) {
+    bool nothing = npc_draws_nothing(e);
+    void *outer = s_npc_rendering;
+    s_npc_rendering = nothing ? NULL : e;
+    ((RenderFn)s_vt[VT_NPC_RENDER].orig)(e, off);
+    bool ran = s_npc_rendering != e;
+    s_npc_rendering = outer;
+    if (!ran) npc_render_callback(e, off);
 }
 static void hk_familiar_render(void *e, const Vector2 *off) {
     ((RenderFn)s_vt[VT_FAMILIAR_RENDER].orig)(e, off);
     g_in_entity_render = true;
     run_args(MC_POST_FAMILIAR_RENDER, true, ENT_I32(e, kEnt_Variant), "ev", (u8 *)e, off);
     g_in_entity_render = false;
+}
+static void rp_door_render(void *door, const Vector2 *off);  // repplus_hooks.inc
+static void hk_door_render(void *door, const Vector2 *off) {
+    ((RenderFn)s_vt[VT_DOOR_RENDER].orig)(door, off);
+    rp_door_render(door, off);
 }
 static void hk_effect_render(void *e, const Vector2 *off) {
     ((RenderFn)s_vt[VT_EFFECT_RENDER].orig)(e, off);
@@ -2681,6 +3620,7 @@ static VoidFn s_clear_refs_got;
  * (Fiend Folio's Briar thistle splits into 3 stingers) makes the game drop entities again from inside the
  * callback; with one "last" slot the nested drop cleared it and the thistle's ClearReferences ran its
  * callback again, without end (HW 0.99.40 China hang, floor 3). PC: once per entity. */
+void api_entity_dropped(const u8 *e);  // api.c
 static void *s_removing[64];
 static int s_nremoving;
 static bool removing(void *e) {
@@ -2699,6 +3639,7 @@ static void clear_refs(void *e, VoidFn orig) {
      * too, but a mod reacting with the world (Andromeda's meteor tears explode: BombExplosionEffects ->
      * EntityList::QueryRadius) crashed the Switch game on restart. The run is over: no callbacks then. */
     if (!s_game_exiting) run(MC_POST_ENTITY_REMOVE, true, ENT_I32(e, kEnt_Type), (u8 *)e, 0, 0);
+    api_entity_dropped((const u8 *)e);  // its last field values, for mods that kept it
     if (orig) orig(e);
     s_nremoving--;
 }
@@ -2837,9 +3778,41 @@ COLLISION_HOOK(hk_coll_tear, VT_COLL_TEAR, MC_PRE_TEAR_COLLISION)
 COLLISION_HOOK(hk_coll_proj, VT_COLL_PROJ, MC_PRE_PROJECTILE_COLLISION)
 COLLISION_HOOK(hk_coll_knife, VT_COLL_KNIFE, MC_PRE_KNIFE_COLLISION)
 COLLISION_HOOK(hk_coll_bomb, VT_COLL_BOMB, MC_PRE_BOMB_COLLISION)
+/* PC Entity_Familiar::Init, after FAMILIAR_INIT and the follower / delayed checks (0x5f072a): the vanilla familiars
+ * in its switch get their OrbitLayer there (a value a mod wrote in the callback is overwritten); every other variant
+ * (the mods' familiars) keeps the mod's, and with a layer >= 0 and Entity+0x16a set (Switch +0x1c2) the game
+ * recalculates that orbit layer and sets OrbitDistance for it (0x5f0807; Switch Init 0xac90c does the same before
+ * our callback, with the layer the game had). `layer` is the OrbitLayer before the callback. */
+static bool familiar_orbit_vanilla(u32 v) {
+    static const u8 kVanilla[] = {30, 31, 32, 33, 35, 43, 44, 45, 50, 60, 65, 68, 69, 70, 83, 84, 116, 117, 121, 123,
+                                  126, 128, 204, 206, 216, 217, 218, 226, 229, 237};
+    for (size_t i = 0; i < sizeof kVanilla; i++)
+        if (v == kVanilla[i]) return true;
+    return false;
+}
+static void familiar_orbit_after_init(u8 *f, s32 layer) {
+    u32 variant = (u32)ENT_I32(f, kEnt_Variant);
+    s32 now = ENT_I32(f, 0xd84);
+    if (now == layer || variant == 235) return;  // 235: PC skips the orbit part
+    if (familiar_orbit_vanilla(variant)) {
+        ENT_I32(f, 0xd84) = layer;
+        return;
+    }
+    if (now < 0 || now >= 0x8000 || !f[0x1c2] || layer >= 0) return;  // (the table read stays inside the module)
+    static void (*recalc)(void *, int, bool);
+    static Vector2 (*distance)(int);
+    if (!recalc) {
+        recalc = (void (*)(void *, int, bool))api_sym("_ZN15IsaacRepentance15Entity_Familiar26recalc_orbit_layer_offsetsEib");
+        distance = (Vector2(*)(int))api_sym("_ZN15IsaacRepentance15Entity_Familiar18get_orbit_distanceEi");
+    }
+    if (!recalc || !distance) return;
+    recalc(f, now, true);
+    *(Vector2 *)(f + 0xd78) = distance(now);  // OrbitDistance
+}
 static void hk_familiar_init(void *e, int type, u32 variant, u32 subtype, u32 seed) {
     ((InitFn)s_vt[VT_FAMILIAR_INIT].orig)(e, type, variant, subtype, seed);
     u8 *f = e, follower = f[0xd88], delayed = f[0xd89];  // IsFollower, IsDelayed
+    s32 layer = ENT_I32(e, 0xd84);                          // OrbitLayer
     run_init(MC_FAMILIAR_INIT, ENT_I32(e, kEnt_Variant), (u8 *)e);
     /* PC calls FAMILIAR_INIT early in Entity_Familiar::Init (0x5f06f6); right after it the game adds the familiar
      * to the followers when IsFollower is set, else to the delayed ones when IsDelayed is set (0x5f06fb). Here the
@@ -2851,13 +3824,19 @@ static void hk_familiar_init(void *e, int type, u32 variant, u32 subtype, u32 se
     }
     if (f[0xd88] && !follower) { if (add_followers) add_followers(e); }
     else if (!f[0xd88] && f[0xd89] && !delayed && add_delayed) add_delayed(e);
+    else if (!f[0xd88] && !f[0xd89]) familiar_orbit_after_init(f, layer);
 }
 
 /* Mod sprites as .png, as on PC: Manager::LoadImage turns every "x.png" into "x.pcx" (the game ships
  * .pcx only) and ImageManager::LoadImage then picks ImagePcx / ImagePng by that extension. A ".pcx"
  * that a mod has only as ".png" goes back to ".png" here, so the game's own PNG loader reads it
  * (libpng, alpha premultiplied like its .pcx, the loader its fonts use). */
+static const char *day_image(const char *path, char *buf, size_t cap);  // repplus_days.inc: a special day's own drawings
 const char *isaaclua_png_redirect(const char *path) {
+    static char day[4][256];
+    static unsigned day_next;
+    hitch_image_begin();
+    path = day_image(path, day[day_next++ % 4], sizeof day[0]);
     static char ring[4][512];
     static unsigned next;
     size_t n = path ? strlen(path) : 0;
@@ -2885,6 +3864,7 @@ enum { kKeepCount = 32, kKeepBytes = 72 << 20, kKeepMinTexels = 256 * 256 };
 static struct { ImgPtr h; u32 bytes, tick; } s_keep[kKeepCount];
 static u32 s_keep_bytes, s_keep_tick;
 static bool s_keep_busy, s_keep_off;
+static u8 s_keep_lock;  // another thread is in here: then an image is not kept, nobody waits
 static void (*s_img_release)(ImgPtr *);
 __attribute__((naked)) static void img_load_x8(void *orig, void *mgr, const char *path, void *vad, u64 flag, ImgPtr *out) {
     __asm__ volatile("mov x16, x0\nmov x0, x1\nmov x1, x2\nmov x2, x3\nmov x3, x4\nmov x8, x5\nbr x16\n");
@@ -2897,20 +3877,74 @@ static void keep_drop(int i) {
     s_keep_busy = false;
     s_keep[i].h.p = s_keep[i].h.rc = NULL, s_keep[i].bytes = 0;
 }
-static void keep_drop_all(void) {
-    if (!s_img_release) return;
-    for (int i = 0; i < kKeepCount; i++) keep_drop(i);
+/* The game's own images as well: at every room change it lets go of the last room's images and reads those of the new one,
+ * mostly the same files again (backdrop, doors, tears, the enemies of the floor). They are kept in the same way, more of them and
+ * of any size: textures live in KAGE's graphics heap (heap 2), of which 1 GB was free on a late floor with 40 mods (HW
+ * 2026-12-25). Nothing is kept while less than kGameHeapFree is left there. */
+enum { kGameCount = 1024, kGameBytes = 192 << 20, kGameHeapFree = 256 << 20 };
+static struct { void *p[kGameCount]; void *rc[kGameCount]; u32 bytes[kGameCount], tick[kGameCount], used, total; } s_game_img;
+#ifdef ISAACLUA_DEBUG
+static bool s_game_img_on = true;  // core.keep_images(bool)
+#else
+enum { s_game_img_on = true };
+#endif
+static void game_drop(u32 i) {
+    ImgPtr h = {s_game_img.p[i], s_game_img.rc[i]};
+    u32 last = --s_game_img.used;
+    s_game_img.total -= s_game_img.bytes[i];
+    s_game_img.p[i] = s_game_img.p[last], s_game_img.rc[i] = s_game_img.rc[last];
+    s_game_img.bytes[i] = s_game_img.bytes[last], s_game_img.tick[i] = s_game_img.tick[last];
+    s_keep_busy = true;
+    s_img_release(&h);
+    s_keep_busy = false;
 }
-__attribute__((used)) void isaaclua_image_keep(ImgPtr *res, const char *path, void *mgr, void *vad, u64 flag) {
-    if (s_keep_busy || s_keep_off || !res || !res->p || !path) return;
-    int slot = -1, oldest = -1;
+static void keep_drop_all(void) {
+    if (!s_img_release || __atomic_test_and_set(&s_keep_lock, __ATOMIC_ACQUIRE)) return;
+    for (int i = 0; i < kKeepCount; i++) keep_drop(i);
+    while (s_game_img.used) game_drop(s_game_img.used - 1);
+    __atomic_clear(&s_keep_lock, __ATOMIC_RELEASE);
+}
+static bool game_heap_low(void) {
+    static size_t (*free_amount)(void *, int);
+    static void *memory;
+    if (!memory) {
+        free_amount = (size_t(*)(void *, int))api_sym("_ZN4KAGE6Memory7Manager19GetFreeMemoryAmountENS0_11eMemoryHeapE");
+        memory = api_sym("_ZN4KAGE6Memory9g_ManagerE");
+        if (!memory || !free_amount) { memory = NULL; return true; }
+    }
+    return free_amount(memory, 2) < kGameHeapFree;
+}
+static int game_find(void *p) {
+    for (u32 i = 0; i < s_game_img.used; i++)
+        if (s_game_img.p[i] == p) return (int)i;
+    return -1;
+}
+/* true if there is room for one more */
+static bool game_make_room(u32 bytes) {
+    if (game_heap_low()) {
+        while (s_game_img.used) game_drop(s_game_img.used - 1);
+        return false;
+    }
+    while (s_game_img.used && (s_game_img.used == kGameCount || s_game_img.total + bytes > kGameBytes)) {
+        u32 oldest = 0;
+        for (u32 i = 1; i < s_game_img.used; i++)
+            if (s_game_img.tick[i] < s_game_img.tick[oldest]) oldest = i;
+        game_drop(oldest);
+    }
+    return bytes <= kGameBytes;
+}
+static void keep_image(ImgPtr *res, const char *path, void *mgr, void *vad, u64 flag) {
+    if (s_keep_busy || s_keep_off || !res || !res->p || !path || (flag & 1)) return;  // flag: a copy of its own, not in the game's cache
+    int slot = game_find(res->p), oldest = -1;
+    if (slot >= 0) { s_game_img.tick[slot] = ++s_keep_tick; return; }
     for (int i = 0; i < kKeepCount; i++) {
         if (s_keep[i].h.p == res->p) { s_keep[i].tick = ++s_keep_tick; return; }
         if (!s_keep[i].h.p) { if (slot < 0) slot = i; }
         else if (oldest < 0 || s_keep[i].tick < s_keep[oldest].tick) oldest = i;
     }
     char tmp[1024];
-    if (!modfs_resolve(path, tmp, sizeof tmp)) return;  // the game's own image
+    bool game = !modfs_resolve(path, tmp, sizeof tmp);
+    if (game && !s_game_img_on) return;
     if (!s_img_release) {
         s_img_release = (void (*)(ImgPtr *))api_sym("_ZN12SmartPointerIN4KAGE8Graphics9ImageBaseEED2Ev");
         if (!s_img_release) { s_keep_off = true; return; }
@@ -2918,9 +3952,10 @@ __attribute__((used)) void isaaclua_image_keep(ImgPtr *res, const char *path, vo
     typedef u32 (*DimFn)(void *);  // ImageBase vtable: width +0x50, height +0x58 (SourceQuad::convert_to_coordinate_space)
     void **vt = *(void ***)res->p;
     u64 texels = (u64)((DimFn)vt[10])(res->p) * ((DimFn)vt[11])(res->p);
-    if (texels < kKeepMinTexels || texels * 4 > kKeepBytes) return;
+    if ((!game && texels < kKeepMinTexels) || texels * 4 > kKeepBytes) return;
     u32 bytes = (u32)(texels * 4);
-    while (s_keep_bytes + bytes > kKeepBytes || slot < 0) {
+    if (game && !game_make_room(bytes)) return;
+    while (!game && (s_keep_bytes + bytes > kKeepBytes || slot < 0)) {
         oldest = -1;
         for (int i = 0; i < kKeepCount; i++)
             if (s_keep[i].h.p && (oldest < 0 || s_keep[i].tick < s_keep[oldest].tick)) oldest = i;
@@ -2928,7 +3963,7 @@ __attribute__((used)) void isaaclua_image_keep(ImgPtr *res, const char *path, vo
         keep_drop(oldest);
         slot = oldest;
     }
-    if (slot < 0) return;
+    if (!game && slot < 0) return;
     ImgPtr h = {NULL, NULL};
     s_keep_busy = true;
     img_load_x8(isaaclua_load_image_orig, mgr, path, vad, flag, &h);
@@ -2937,9 +3972,29 @@ __attribute__((used)) void isaaclua_image_keep(ImgPtr *res, const char *path, vo
         if (h.p || h.rc) { s_keep_busy = true; s_img_release(&h); s_keep_busy = false; }
         return;
     }
+    if (game) {
+        u32 i = s_game_img.used++;
+        s_game_img.p[i] = h.p, s_game_img.rc[i] = h.rc, s_game_img.bytes[i] = bytes, s_game_img.tick[i] = ++s_keep_tick;
+        s_game_img.total += bytes;
+        return;
+    }
     s_keep[slot].h = h, s_keep[slot].bytes = bytes, s_keep[slot].tick = ++s_keep_tick;
     s_keep_bytes += bytes;
 }
+__attribute__((used)) void isaaclua_image_keep(ImgPtr *res, const char *path, void *mgr, void *vad, u64 flag) {
+    hitch_image_end(path);
+    if (__atomic_test_and_set(&s_keep_lock, __ATOMIC_ACQUIRE)) return;
+    keep_image(res, path, mgr, vad, flag);
+    __atomic_clear(&s_keep_lock, __ATOMIC_RELEASE);
+}
+#ifdef ISAACLUA_DEBUG
+/* core.keep_images([bool]) -> number, MB of the game's images kept; false lets go of them and keeps no more */
+static int c_keep_images(lua_State *l) {
+    if (lua_gettop(l) >= 1 && !(s_game_img_on = lua_toboolean(l, 1))) keep_drop_all();
+    lua_pushinteger(l, s_game_img.used), lua_pushnumber(l, s_game_img.total / 1048576.0);
+    return 2;
+}
+#endif
 /* ImageManager::LoadImage(this, path, vad, bool) returns its image handle through x8: a trampoline that
  * swaps x1 (the .png redirect), calls the game's function and then shows the handle to isaaclua_image_keep */
 __attribute__((naked)) static void hk_load_image(void) {
@@ -3021,11 +4076,65 @@ static void grow_malloc_budget(const struct nnro_Module *m) {
         *slot = (u64)(uintptr_t)&s_main_heap_size;
 }
 
+/* Game speed after lag. run_repentance (0x4c0840) keeps d9 = when the last update was due, d10 = the time read
+ * before it. After an update it renders once the update is less than 2 ms late (else it runs another update
+ * without a render, at most 4 in a row), and then sets d9 = d10 (0x4c08f4). An extra update moves d9 ahead of
+ * real time, and that reset throws the lead away: when frames take 19-35 ms the game runs an extra update on
+ * most frames and plays faster than real time (simulated: 83 updates/s at 50 fps instead of 60). IsaacRender is
+ * called just before the reset: d10 = max(d10, d9) there makes it d9 = max(d9, now), so the schedule keeps its
+ * lead and the game stays at 60 updates/s. d10 is the loop's own register (callee-saved, IsaacRender keeps it).
+ * Its only other use is the frame time for the game's fps counter. isaaclua.ini game_speed_fix = 0 turns it off. */
+void *isaaclua_isaac_render_orig;
+u8 isaaclua_speed_fix = 1;
+#ifndef ISAACLUA_HOST_TEST
+__attribute__((naked)) static void hk_isaac_render(void) {
+    __asm__ volatile("adrp x16, isaaclua_speed_fix\n"
+                     "ldrb w16, [x16, :lo12:isaaclua_speed_fix]\n"
+                     "cbz w16, 1f\n"
+                     "fmax d10, d10, d9\n"
+                     "1:\n"
+                     "adrp x16, isaaclua_isaac_render_orig\n"
+                     "ldr x16, [x16, :lo12:isaaclua_isaac_render_orig]\n"
+                     "br x16\n");
+}
+#else
+static void hk_isaac_render(void) {}
+#endif
+
 /* Exact build we analysed: Repentance.nro from update v524288 (1.7.9b). */
 static const u8 kRepBuildId[8] = {0x91, 0xc7, 0x3f, 0xdd, 0x57, 0x50, 0x61, 0x31};
 #define kOff_GetPlanetariumChance 0x3d58bc
 
 static bool s_ready = false;
+
+/* While the game starts the CPU runs at 1785 MHz in place of 1020 (nn::oe's boost, made for loading screens; the GPU is slow
+ * meanwhile, and the game never asks for it): reading the mods and the game's own files is nearly all CPU work. From the
+ * moment Repentance.nro is there until the first controller poll, when the menu is about to run. */
+#ifndef ISAACLUA_HOST_TEST
+void nnoe_Initialize(void) __asm__("_ZN2nn2oe10InitializeEv");  // does nothing the second time, when the game calls it
+void nnoe_SetCpuBoostMode(int mode) __asm__("_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE");
+#else
+static void nnoe_Initialize(void) {}
+static void nnoe_SetCpuBoostMode(int mode) { (void)mode; }
+#endif
+static s64 s_start_tick[3];  // Repentance.nro loaded, the mods loaded, the first controller poll
+static bool s_boosted;
+static void start_boost(void) {
+    s_start_tick[0] = nnosGetSystemTick();
+    nnoe_Initialize();
+    nnoe_SetCpuBoostMode(1);
+    s_boosted = true;
+}
+static void start_boost_end(void) {
+    if (!s_boosted) return;
+    s_boosted = false;
+    nnoe_SetCpuBoostMode(0);
+    s_start_tick[2] = nnosGetSystemTick();
+    s64 f = nnosGetSystemTickFrequency() / 1000;
+    if (!L || f <= 0) return;  // debug.getregistry()["isaaclua.start_ms"]: loading the mods, then up to the menu
+    lua_pushfstring(L, "%d %d", (int)((s_start_tick[1] - s_start_tick[0]) / f), (int)((s_start_tick[2] - s_start_tick[1]) / f));
+    lua_setfield(L, LUA_REGISTRYINDEX, "isaaclua.start_ms");
+}
 
 static void on_module_loaded(const struct nnro_Module *m) {
     uintptr_t gpc = 0;
@@ -3043,9 +4152,12 @@ static void on_module_loaded(const struct nnro_Module *m) {
     if (!mod_open(&s_rep, base)) return;
     s_ready = true;
     s_rep_module = m;
+    start_boost();
     grow_malloc_budget(m);
 
     lookup(m, "_ZN15IsaacRepentance6g_GameE", &G.g_Game);
+    lookup(m, "_ZN4KAGE8Graphics7Manager18PresentWithoutSwapEv", &s_present_no_swap);
+    lookup(m, "_ZN4KAGE8Graphics9g_ManagerE", &s_gfx_mgr);
     lookup(m, "_ZN15IsaacRepentance9g_ManagerE", &G.g_Manager);
     lookup(m, "_ZN15IsaacRepentance5WIDTHE", &G.width);
     lookup(m, "_ZN15IsaacRepentance6HEIGHTE", &G.height);
@@ -3077,6 +4189,7 @@ static void on_module_loaded(const struct nnro_Module *m) {
     lookup(m, "_ZNK15IsaacRepentance13Entity_Player14HasCollectibleENS_16eCollectibleTypeEb", &G.has_collectible);
     lookup(m, "_ZNK15IsaacRepentance13Entity_Player10HasTrinketENS_12eTrinketTypeEb", &G.has_trinket);
     lookup(m, "_ZN15IsaacRepentance13Entity_Player10AddTrinketENS_12eTrinketTypeEb", &G.add_trinket);
+    lookup(m, "_ZNK15IsaacRepentance13Entity_Player18NumCollectibleHeldENS_16eCollectibleTypeEb", &G.num_collectible_held);
     lookup(m, "_ZN15IsaacRepentance13Entity_Player13UseActiveItemENS_16eCollectibleTypeEjii", &G.use_active_item);
     lookup(m, "_ZN15IsaacRepentance13Entity_Player13EvaluateItemsEv", &G.evaluate_items);
     lookup(m, "_ZNK15IsaacRepentance4Room21WorldToScreenPositionEN4KAGE4Math7Vector2E", &G.world_to_screen);
@@ -3125,10 +4238,20 @@ static void on_module_loaded(const struct nnro_Module *m) {
         s_load_boss_pools = (LoadBossPoolsFn)hook_got(&s_rep, "_ZN15IsaacRepentance8BossPool9LoadPoolsEPKcPNS_8ModEntryE",
                                                       (void *)hk_load_boss_pools);
     }
-    if (!lua_start()) return;
+    bool started = lua_start();
+    s_start_tick[1] = nnosGetSystemTick();
+    if (!started) return start_boost_end();  // no hook will end it
 
     /* hooks nobody else uses: now */
+    s_send_vibration = (SendVibrationFn)hook_got_to(
+        &s_rep, "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE",
+        (void *)hk_send_vibration, (void *)nnhid_SendVibrationValue);
+#ifdef ISAACLUA_DEBUG
+    s_pad_lost = (bool (*)(void *, unsigned, unsigned))hook_got(
+        &s_rep, "_ZN15IsaacRepentance11PauseScreen30controller_disconnect_handlingEjj", (void *)hk_pad_lost);
+#endif
     s_game_update = (VoidFn)hook_got(&s_rep, "_ZN15IsaacRepentance4Game6UpdateEv", (void *)hk_game_update);
+    isaaclua_isaac_render_orig = hook_got(&s_rep, "_ZN15IsaacRepentance11IsaacRenderEv", (void *)hk_isaac_render);
     s_have_game_update = s_game_update != NULL;
     s_evaluate_items = (VoidFn)hook_got(&s_rep, "_ZN15IsaacRepentance13Entity_Player13EvaluateItemsEv",
                                         (void *)hk_evaluate_items);
@@ -3155,21 +4278,44 @@ static void on_module_loaded(const struct nnro_Module *m) {
                                                 (void *)hk_action_triggered);
     s_action_value = (ActionValueFn)hook_got(&s_rep, "_ZN4KAGE5Input11ManagerBase14GetActionValueEjjPj",
                                              (void *)hk_action_value);
+    s_input_poll = (VoidFn)hook_got(&s_rep, "_ZN4KAGE5Input7Manager4PollEv", (void *)hk_input_poll);
+    s_game_process_input = (VoidFn)hook_got(&s_rep, "_ZN15IsaacRepentance4Game12ProcessInputEv", (void *)hk_game_process_input);
     /* 0.99.25 hooked Manager::IsActionPressed / IsActionTriggered / GetActionValue here for the MC_INPUT_ACTION
      * entity and crashed on the console: the slot hook_got found is the one the game's code calls for
      * KAGE::Input::ManagerBase (Cutscene::Update, bl PLT 0x671b90 with x0 = the input manager, x2 = ctrl -1),
      * so hk_mgr_* got (manager, action, ctrl) and took ctrl 0xffffffff for the entity. Manager::IsAction* itself
      * is reached by direct bl, not via the GOT: no entity until a code hook exists */
     (void)hk_mgr_pressed, (void)hk_mgr_triggered, (void)hk_mgr_value;
+#ifndef ISAACLUA_HOST_TEST
+    if (!overlap_install(s_rep.base, overlap_hook, api_sym)) overlay_add("gpu_overlap: not available", OVERLAY_WARN);
+    isaaclua_save_hooks(overlap_hook);
+#endif
     install_mods_menu(&s_rep);
+    install_widget(&s_rep);
     daily_install(&s_rep);
+    rp_daily_install(&s_rep);
+    rp_days_install(&s_rep);
     s_get_collectible = (GetCollectibleFn)hook_got(
         &s_rep, "_ZN15IsaacRepentance8ItemPool14GetCollectibleENS0_13eItemPoolTypeEjjNS_16eCollectibleTypeE",
         (void *)hk_get_collectible);
     s_level_init = (VoidFn)hook_got(&s_rep, "_ZN15IsaacRepentance5Level4InitEv", (void *)hk_level_init);
+    s_invalidate_crafting = (CraftFn)hook_got(&s_rep, "_ZN15IsaacRepentance3HUD22InvalidateCraftingItemEPNS_13Entity_PlayerE",
+                                              (void *)hk_invalidate_crafting);
+    s_clear_damage_frame = (FamIntFn)hook_got(&s_rep, "_ZNK15IsaacRepentance15Entity_Familiar19GetClearDamageFrameEv",
+                                              (void *)hk_clear_damage_frame);
+#ifndef ISAACLUA_HOST_TEST
+    /* after repplus_install: these shims come first and pass everything on */
+    s_npc_is_playing_prev = hook_got(&s_rep, "_ZNK15IsaacRepentance4ANM29IsPlayingEPKc", (void *)npc_hk_is_playing);
+    s_npc_first_coll_prev = hook_got(&s_rep, "_ZN15IsaacRepentance13PlayerManager21FirstCollectibleOwnerENS_16eCollectibleTypeEPPNS_3RNGEb",
+                                     (void *)npc_hk_first_coll);
+    s_npc_icon_site = s_rep.base + kOff_NpcRenderIconRet, s_npc_bar_site = s_rep.base + kOff_NpcRenderBarRet;
+#endif
     s_game_init = (VoidFn)hook_got(&s_rep, "_ZN15IsaacRepentance4Game4InitEv", (void *)hk_game_init);
     s_start_saved = (StartSavedFn)hook_got(&s_rep, "_ZN15IsaacRepentance4Game19StartFromSavedStateERKNS_9GameStateE",
                                            (void *)hk_start_saved);
+    hook_got(&s_rep, "KAGE_LogMessage", (void *)hk_kage_log);
+    s_try_display_room = (DisplayRoomFn)hook_got(&s_rep, "_ZN15IsaacRepentance5Level16try_display_roomERNS_14RoomDescriptorEPS1_NS_9eDoorSlotE",
+                                                 (void *)hk_try_display_room);
     s_level_change_room = (ChangeRoomFn)hook_got(&s_rep, "_ZN15IsaacRepentance5Level10ChangeRoomEii",
                                                  (void *)hk_level_change_room);
     hook_got(&s_rep, "_Znwm", (void *)hk_new);
@@ -3209,6 +4355,7 @@ static void on_module_loaded(const struct nnro_Module *m) {
         {VT_PLAYER_RENDER, "_ZN15IsaacRepentance13Entity_Player6RenderERKN4KAGE4Math7Vector2E", (void *)hk_player_render},
         {VT_PICKUP_RENDER, "_ZN15IsaacRepentance13Entity_Pickup6RenderERKN4KAGE4Math7Vector2E", (void *)hk_pickup_render},
         {VT_EFFECT_RENDER, "_ZN15IsaacRepentance13Entity_Effect6RenderERKN4KAGE4Math7Vector2E", (void *)hk_effect_render},
+        {VT_DOOR_RENDER, "_ZN15IsaacRepentance15GridEntity_Door6RenderERKN4KAGE4Math7Vector2E", (void *)hk_door_render},
         {VT_PICKUP_COLLISION, "_ZN15IsaacRepentance13Entity_Pickup16handle_collisionEPNS_6EntityEb", (void *)hk_pickup_collision},
         {VT_TEAR_INIT, "_ZN15IsaacRepentance11Entity_Tear4InitENS_11eEntityTypeEjjj", (void *)hk_tear_init},
         {VT_TEAR_RENDER, "_ZN15IsaacRepentance11Entity_Tear6RenderERKN4KAGE4Math7Vector2E", (void *)hk_tear_render},
@@ -3244,12 +4391,15 @@ static void on_module_loaded(const struct nnro_Module *m) {
         {VT_KNIFE_UPDATE, "_ZN15IsaacRepentance12Entity_Knife6UpdateEv", (void *)hk_knife_update},
         {VT_KNIFE_RENDER, "_ZN15IsaacRepentance12Entity_Knife6RenderERKN4KAGE4Math7Vector2E", (void *)hk_knife_render},
         {VT_FAMILIAR_RENDER, "_ZN15IsaacRepentance15Entity_Familiar6RenderERKN4KAGE4Math7Vector2E", (void *)hk_familiar_render},
+        {VT_SLOT_INIT, "_ZN15IsaacRepentance11Entity_Slot4InitENS_11eEntityTypeEjjj", (void *)hk_slot_init},
+        {VT_IMAGE_PCX, "_ZN4KAGE8Graphics8ImagePcx4LoadEPKhjPKc", (void *)pcx_load},  // pcx.c
     };
     for (size_t i = 0; i < sizeof kVt / sizeof *kVt; i++) {
         s_vt[kVt[i].i].sym = kVt[i].sym;
         s_vt[kVt[i].i].hook = kVt[i].hook;
         lookup(m, kVt[i].sym, &s_vt[kVt[i].i].orig);
     }
+    if (!pcx_install((void *)s_vt[VT_IMAGE_PCX].orig, api_sym)) s_vt[VT_IMAGE_PCX].orig = NULL;
     int nvt = patch_vtables(&s_rep);
     /* Lua Entity:TakeDamage goes through the ENTITY_TAKE_DMG hook as on PC (its vtable call reaches the callback);
      * the symbols in native.c isaaclua_sym_hooked_name[2..7] */
@@ -3264,6 +4414,7 @@ static void on_module_loaded(const struct nnro_Module *m) {
     if (mounted_orig) *mounted = (u64)(uintptr_t)modfs_hook(mounted_orig);
     else mounted = NULL;
     int npad = install_npad_hooks(&s_rep);
+    if (!npad) start_boost_end();
 #ifdef ISAACLUA_DEBUG
     /* remote control brings the network up (nifm request). The game's own KAGE::Network::Manager thread then
      * sees it (check_connections, 0x4ffc1c) and dispatches on a NEX scheduler the Switch build never created
@@ -3350,16 +4501,75 @@ void test_set_originals(VoidFn update, VoidFn hud, VoidFn eval, VoidFn player_up
     s_vt[VT_PLAYER].orig = s_vt[VT_PICKUP].orig = player_update;
 }
 void test_game_update(void *g) {
+    if (console_pause()) return;
     s_game_update(g);
     g_engine_ready = true;
     game_tick();
 }
 void test_hud_render(void *h) { hk_hud_render(h); }
+lua_State *test_lua_state(void) { return L; }
+void test_set_mod_off(const char *dir, bool off) {
+    char path[128];
+    snprintf(path, sizeof path, "rom:/mods/%s/", dir);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s_modoff_ref);
+    lua_pushstring(L, path);
+    lua_pushboolean(L, off);
+    lua_call(L, 2, 0);
+}
+static void t_game_render(void *g) { (void)g; }
+/* the Game::Render hook on (1) or off (0); test_game_render: the end of Game::Render */
+void test_use_game_render(int on) { s_game_render = on ? t_game_render : NULL; }
+void test_game_render(void *g) { hk_game_render(g); }
+void test_room_rendered(void) { render_mods(); }
+bool native_test_no_object(lua_State *S);
+bool test_call_no_object(void) { return native_test_no_object(L); }
+/* PushRenderTarget from Lua and from the engine: in a frame, only Lua's flushes the image queue first */
+static char s_t_push[64];
+static void t_note(const char *s) { strncat(s_t_push, s, sizeof s_t_push - strlen(s_t_push) - 1); }
+static void t_present(void *m) { (void)m; t_note("flush "); }
+static void t_push(void) { t_note("push "); }
+static int t_lua_push(lua_State *S) { (void)S; hk_push_target(); return 0; }
+const char *test_push_target(bool in_frame, bool from_lua) {
+    s_present_no_swap = t_present;
+    s_push_target = t_push;
+    s_t_push[0] = 0;
+    s_in_game_render = in_frame;
+    if (from_lua) { lua_pushcfunction(L, t_lua_push); lua_call(L, 0, 0); }
+    else hk_push_target();
+    s_in_game_render = false;
+    return s_t_push;
+}
+/* crash 1.0.2 on the host: the newest POST_RENDER callback's _ENV upvalue gets the value seen on the console
+ * (tag still "table"), for the callback of the mod named envtest; returns whether one was found */
+int test_corrupt_env(void) {
+    int top = lua_gettop(L), ok = 0;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s_cbs_ref);
+    lua_rawgeti(L, -1, MC_POST_RENDER);
+    for (lua_Integer i = (lua_Integer)lua_rawlen(L, -1); i >= 1 && !ok; i--) {
+        lua_settop(L, top + 2);
+        if (lua_rawgeti(L, -1, i) != LUA_TTABLE || lua_getfield(L, -1, "mod") != LUA_TTABLE ||
+            lua_getfield(L, -1, "Name") != LUA_TSTRING || strcmp(lua_tostring(L, -1), "envtest") != 0) continue;
+        lua_pop(L, 2);
+        lua_getfield(L, -1, "fn");
+        const char *name;
+        for (int u = 1; (name = lua_getupvalue(L, -1, u)) != NULL; u++) {
+            lua_pop(L, 1);
+            if (strcmp(name, "_ENV") != 0) continue;
+            LClosure *cl = (LClosure *)lua_topointer(L, -1);
+            cl->upvals[u - 1]->v->value_.gc = (GCObject *)(uintptr_t)0xb7cf3890b3311ae9ULL;
+            ok = 1;
+        }
+    }
+    lua_settop(L, top);
+    return ok;
+}
 void *test_modfs_hook(void *orig) { return modfs_hook(orig); }
 void test_evaluate_items(void *p) { hk_evaluate_items(p); }
 void test_player_update(void *p) { hk_player_update(p); }
 void test_pickup_update(void *p) { hk_pickup_update(p); }
 /* evaluates a Lua expression, result as a string (static buffer) */
+static int l_test_note(lua_State *L) { ((void (*)(const char *))lua_touserdata(L, lua_upvalueindex(1)))(lua_tostring(L, 1)); return 0; }
+void test_lua_register(const char *name, void (*fn)(const char *)) { lua_pushlightuserdata(L, (void *)fn); lua_pushcclosure(L, l_test_note, 1); lua_setglobal(L, name); }
 const char *test_lua_eval(const char *expr) {
     static char out[256];
     char code[2048];
@@ -3369,6 +4579,16 @@ const char *test_lua_eval(const char *expr) {
     lua_pop(L, 1);
     return out;
 }
+#ifdef ISAACLUA_DEBUG
+const char *test_hitch(float ms) {  // core.hitch
+    static char out[8192];
+    lua_pushcfunction(L, c_hitch);
+    if (ms > 0) return g_perf = true, lua_pushnumber(L, ms), lua_call(L, 1, 0), "";
+    lua_call(L, 0, 1);
+    snprintf(out, sizeof out, "%s", lua_tostring(L, -1));
+    return lua_pop(L, 1), out;
+}
+#endif
 int test_lua_kb(void) { if (L && getenv("FULLGC")) lua_gc(L, LUA_GCCOLLECT, 0); return L ? lua_gc(L, LUA_GCCOUNT, 0) : 0; }
 static u64 t_use_item(void *p, int i, u32 f, int s, int v) { (void)p, (void)i, (void)f, (void)s, (void)v; return 1; }
 static u64 t_use_card(void *p, int c, u32 f) { (void)p, (void)c, (void)f; return 1; }
@@ -3380,6 +4600,11 @@ bool test_use_item(void *p, int item) {
     s_use_item = t_use_item;
     return hk_use_item(p, item, 0, 0, 0) != 0;
 }
+int test_low_memory_due(int level, int failed, u64 now, int after) {  // after: the level once the caches are freed
+    if (!low_memory_due(level, failed, now)) return 0;
+    s_low_level = after, s_low_time = now;
+    return 1;
+}
 u64 test_use_item_result(void *p, int item) { s_use_item = t_use_item; return hk_use_item(p, item, 0, 0, 0); }
 void test_use_card(void *p, int card) { s_use_card = t_use_card, hk_use_card(p, card, 0); }
 void test_use_pill(void *p, int effect) { s_use_pill = t_use_pill, hk_use_pill(p, effect, 0, 0); }
@@ -3389,6 +4614,9 @@ static void t_start_saved(void *g, const void *st) { (void)g, (void)st; }
 /* a run made by Manager::execute_start_game: Game::Init, then StartFromSavedState when continued */
 static void t_change_room(void *l, int i, int d) { (void)l, (void)i, (void)d; }
 void test_change_room(void *level) { s_level_change_room = t_change_room, hk_level_change_room(level, 0, 0); }
+void test_change_room_to(void *level, int idx, int dim) {
+    s_level_change_room = t_change_room, hk_level_change_room(level, idx, dim);
+}
 void test_game_start(void *g, bool continued) {
     s_game_init = t_game_init, s_start_saved = t_start_saved;
     hk_game_init(g);
@@ -3458,9 +4686,24 @@ void test_familiar_render(void *e) {
 }
 static void t_npc_update(void *e) { (void)e, plugin_log("npc updated"); }
 void test_npc_update(void *e) { s_vt[VT_NPC].orig = (VoidFn)t_npc_update, hk_npc_update(e); }
+static void t_quiet(void *e) { (void)e; }
+void test_effect_update(void *e) { s_vt[VT_EFFECT].orig = (VoidFn)t_quiet, hk_effect_update(e); }
 void test_npc_render(void *e) {
     s_vt[VT_NPC_RENDER].orig = (VoidFn)t_render;
     Vector2 off = {0, 0};
+    hk_npc_render(e, &off);
+}
+static void t_npc_render_mid(void *e, const Vector2 *off) {
+    u8 frame[0x50];  // the function's frame: its offset, moved by 3, 4
+    Vector2 own = {off->x + 3, off->y + 4};
+    memcpy(frame, &own, sizeof own);
+    npc_render_mid(e, frame + 0x50);
+    npc_render_mid(e, frame + 0x50);  // the second site: the callback ran already
+    plugin_log("npc icons");
+}
+void test_npc_render_mid(void *e) {
+    s_vt[VT_NPC_RENDER].orig = (VoidFn)t_npc_render_mid;
+    Vector2 off = {1, 1};
     hk_npc_render(e, &off);
 }
 static void t_npc_death(void *e) { (void)e; }
@@ -3493,6 +4736,11 @@ int test_get_collectible(int pool, int item) {
     s_get_collectible = t_get_collectible, t_roll_item = item;
     return hk_get_collectible(NULL, pool, 1234, 0, 25);
 }
+static int l_test_roll(lua_State *l) {
+    lua_pushinteger(l, hk_get_collectible(NULL, (int)luaL_checkinteger(l, 1), 1234, 0, 25));
+    return 1;
+}
+void test_set_roll(void) { lua_register(L, "test_roll", l_test_roll); }
 static RoomEntry t_spawned;
 static u64 t_spawn_entity(void *room, u32 grid, const RoomEntry *e, u32 seed, void **out, bool b) {
     (void)room, (void)grid, (void)seed, (void)out, (void)b;
@@ -3527,6 +4775,20 @@ bool test_take_damage(void *e, float amount, bool *game_ran) {
     *game_ran = t_damage_calls > before;
     return r;
 }
+/* a fake Update: the game's steps before and after the point where PC runs FAMILIAR_UPDATE (logged) */
+static void t_familiar_update(void *e) {
+    familiar_update_mid(e);
+    ENT_F32(e, kEnt_Position) += ENT_F32(e, kEnt_Velocity);  // the game moves it after (base Entity::Update)
+}
+static void t_familiar_update_short(void *e) { (void)e; }
+void test_familiar_update(void *e, bool early_return) {
+    s_vt[VT_FAMILIAR].orig = (VoidFn)(early_return ? t_familiar_update_short : t_familiar_update);
+    hk_familiar_update(e);
+}
+void test_familiar_init(void *e) {
+    s_vt[VT_FAMILIAR_INIT].orig = (VoidFn)t_init;
+    hk_familiar_init(e, 3, (u32)ENT_I32(e, kEnt_Variant), 0, 1);
+}
 void test_entity_init(void *e) {
     s_vt[VT_PLAYER_INIT].orig = s_vt[VT_PICKUP_INIT].orig = (VoidFn)t_init;
     if (ENT_I32(e, kEnt_Type) == 1) hk_player_init(e, 1, 0, 0, 1);
@@ -3536,3 +4798,5 @@ void test_entity_init(void *e) {
 
 #include "daily_hooks.inc"
 #include "repplus_hooks.inc"
+#include "repplus_daily.inc"
+#include "repplus_days.inc"

@@ -38,6 +38,11 @@
 */
 #define GCSWEEPCOST	((sizeof(TString) + 4) / 4)
 
+/* isaaclua: what one swept object counts against a step, times this. Lua counts it as 7 units, but freeing it (a cache miss,
+** the allocator) takes as long as marking some 60 bytes: the end of a collection made about 20 frames in a row 2 to 3 times as
+** long. At 8 the sweep goes at the time per frame of the marking; the garbage still goes 3 times faster than new comes. */
+#define GCSWEEPSLOW	8
+
 /* maximum number of elements to sweep in each single step */
 #define GCSWEEPMAX	(cast_int((GCSTEPSIZE / GCSWEEPCOST) / 4))
 
@@ -1033,7 +1038,7 @@ static lu_mem sweepstep (lua_State *L, global_State *g,
     g->sweepgc = sweeplist(L, g->sweepgc, GCSWEEPMAX);
     g->GCestimate += g->GCdebt - olddebt;  /* update estimate */
     if (g->sweepgc)  /* is there still something to sweep? */
-      return (GCSWEEPMAX * GCSWEEPCOST);
+      return (GCSWEEPMAX * GCSWEEPCOST * GCSWEEPSLOW);
   }
   /* else enter next state */
   g->gcstate = nextstate;

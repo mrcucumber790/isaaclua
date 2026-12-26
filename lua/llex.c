@@ -67,6 +67,27 @@ static void save (LexState *ls, int c) {
 }
 
 
+/* (isaaclua) mods bring tens of megabytes of source: runs of plain characters are taken from the reader's buffer at once
+** instead of one by one. saverun: the 'n' characters after the current one are saved with it, the next one is read. */
+static void saverun (LexState *ls, size_t n) {
+  Mbuffer *b = ls->buff;
+  ZIO *z = ls->z;
+  save(ls, ls->current);
+  if (luaZ_bufflen(b) + n > luaZ_sizebuffer(b)) {
+    size_t newsize = luaZ_sizebuffer(b);
+    if (newsize >= MAX_SIZE/4)
+      lexerror(ls, "lexical element too long", 0);
+    while (luaZ_bufflen(b) + n > newsize) newsize *= 2;
+    luaZ_resizebuffer(ls->L, b, newsize);
+  }
+  memcpy(luaZ_buffer(b) + luaZ_bufflen(b), z->p, n);
+  luaZ_bufflen(b) += n;
+  z->p += n;
+  z->n -= n;
+  next(ls);
+}
+
+
 void luaX_init (lua_State *L) {
   int i;
   TString *e = luaS_newliteral(L, LUA_ENV);  /* create env name */
@@ -128,6 +149,7 @@ TString *luaX_newstring (LexState *ls, const char *str, size_t l) {
   lua_State *L = ls->L;
   TValue *o;  /* entry for 'str' */
   TString *ts = luaS_newlstr(L, str, l);  /* create new string */
+  if (isreserved(ts)) return ts;  /* (isaaclua) never collected: needs no anchor */
   setsvalue2s(L, L->top++, ts);  /* temporarily anchor it in stack */
   o = luaH_set(L, ls->h, L->top - 1);
   if (ttisnil(o)) {  /* not in use yet? */
@@ -419,8 +441,12 @@ static void read_string (LexState *ls, int del, SemInfo *seminfo) {
          /* go through */
        no_save: break;
       }
-      default:
-        save_and_next(ls);
+      default: {
+        const char *p = ls->z->p;
+        size_t n = 0, left = ls->z->n;
+        while (n < left && p[n] != del && p[n] != '\\' && p[n] != '\n' && p[n] != '\r') n++;
+        saverun(ls, n);
+      }
     }
   }
   save_and_next(ls);  /* skip delimiter */
@@ -438,6 +464,8 @@ static int llex (LexState *ls, SemInfo *seminfo) {
         break;
       }
       case ' ': case '\f': case '\t': case '\v': {  /* spaces */
+        ZIO *z = ls->z;
+        while (z->n > 0 && (*z->p == ' ' || *z->p == '\t')) z->p++, z->n--;
         next(ls);
         break;
       }
@@ -456,8 +484,14 @@ static int llex (LexState *ls, SemInfo *seminfo) {
           }
         }
         /* else short comment */
-        while (!currIsNewline(ls) && ls->current != EOZ)
-          next(ls);  /* skip until end of line (or end of file) */
+        while (!currIsNewline(ls) && ls->current != EOZ) {
+          ZIO *z = ls->z;  /* skip until end of line (or end of file) */
+          const char *p = z->p, *e = p + z->n;
+          while (p < e && *p != '\n' && *p != '\r') p++;
+          z->n -= p - z->p;
+          z->p = p;
+          next(ls);
+        }
         break;
       }
       case '[': {  /* long string or simply '[' */
@@ -527,8 +561,11 @@ static int llex (LexState *ls, SemInfo *seminfo) {
         if (lislalpha(ls->current)) {  /* identifier or reserved word? */
           TString *ts;
           do {
-            save_and_next(ls);
-          } while (lislalnum(ls->current));
+            const char *p = ls->z->p;
+            size_t n = 0, left = ls->z->n;
+            while (n < left && lislalnum(cast_uchar(p[n]))) n++;
+            saverun(ls, n);
+          } while (lislalnum(ls->current));  /* (the reader's buffer ended inside the name) */
           ts = luaX_newstring(ls, luaZ_buffer(ls->buff),
                                   luaZ_bufflen(ls->buff));
           seminfo->ts = ts;

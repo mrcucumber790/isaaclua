@@ -413,12 +413,8 @@ static int ll_loadlib (lua_State *L) {
 */
 
 
-static int readable (const char *filename) {
-  FILE *f = fopen(filename, "r");  /* try to open file */
-  if (f == NULL) return 0;  /* open failed */
-  fclose(f);
-  return 1;
-}
+int isaaclua_readable (const char *filename);  /* (isaaclua) libc/libc.c: knows the mods' files without opening them */
+#define readable isaaclua_readable
 
 
 static const char *pushnexttemplate (lua_State *L, const char *path) {

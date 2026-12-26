@@ -52,7 +52,7 @@ if [ "$1" = repplus-public ]; then
     cp out/subsdk8 $C/exefs/subsdk8
     cp -r test/mods_repplus/isaac-repplus $MD
     grep -v '^#' tools/repplus/assets.tsv | cut -f2 | while IFS= read -r f; do rm -f "$MD/$f"; done
-    rm -f $MD/resources/font/repplus/mystuff12.fnt $MD/resources/font/repplus/mystuff12_0.png
+    rm -f $MD/resources/font/repplus/*
     find $MD -type d -empty -delete
     cp example/isaaclua.ini $C/romfs/isaaclua.ini
     printf 'Put PC mods here, one folder per mod (as in the PC mods folder): mods/<mod folder>/main.lua\nКлади сюда ПК-моды, каждый в своей папке: mods/<папка мода>/main.lua\n' > $C/romfs/mods/PUT_MODS_HERE.txt

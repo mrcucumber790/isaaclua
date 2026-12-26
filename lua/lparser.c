@@ -243,8 +243,10 @@ static int newupvalue (FuncState *fs, TString *name, expdesc *v) {
 
 static int searchvar (FuncState *fs, TString *n) {
   int i;
+  const Vardesc *act = fs->ls->dyd->actvar.arr + fs->firstlocal;  /* (isaaclua) read once: this loop runs for every name */
+  const LocVar *vars = fs->f->locvars;
   for (i = cast_int(fs->nactvar) - 1; i >= 0; i--) {
-    if (eqstr(n, getlocvar(fs, i)->varname))
+    if (eqstr(n, vars[act[i].idx].varname))
       return i;
   }
   return -1;  /* not found */

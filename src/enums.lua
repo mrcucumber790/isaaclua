@@ -3126,9 +3126,7 @@ BackdropType = {
   MINES_SHAFT = 58,
   ASHPIT_SHAFT = 59,
   DARK_CLOSET = 60,
-  DEATHMATCH = 61,
-  LIL_PORTAL = 62,
-  NUM_BACKDROPS = 63,
+  NUM_BACKDROPS = 61,
 }
 EntityCollisionClass = {
   ENTCOLL_NONE = 0,

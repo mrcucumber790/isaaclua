@@ -6,7 +6,10 @@
  * Input comes from the game's own nn::hid::GetNpadState calls (hooked in main.c): we see each state
  * after the SDK filled it, and can clear buttons before the game reads them. A single press of a combo
  * button is held back for a few polls, so pressing + and - together never reaches the game as + (pause);
- * a quick tap of + alone is passed on late instead. */
+ * a quick tap of + alone is passed on late instead.
+ *
+ * Console mode (src/console.lua: the ` key, or + and - held for half a second): the same keys under the debug console,
+ * one row shorter, with the pad's other buttons as the keys a console needs. The game stands still meanwhile. */
 #include <string.h>
 #include <stdlib.h>
 
@@ -57,6 +60,16 @@ static int s_repeat = 0;
 static s64 s_last_frame_tick = 0, s_last_toggle_tick = 0;
 
 static s64 ms_since(s64 t) { return (nnosGetSystemTick() - t) * 1000 / nnosGetSystemTickFrequency(); }
+
+/* console mode: buttons that are not a key of the PC's keyboard reach console.lua as these codes */
+enum { K_CON_ERASE = 471, K_CON_SYSTEM = 472, K_CON_FONT = 473, K_CON_SCROLL_UP = 474, K_CON_SCROLL_DOWN = 475 };
+static bool s_con;
+static int s_combo_held;        // render frames the combo has been held since it opened the keyboard
+static bool s_unshift;          // a letter was typed: Shift goes off (after the console has read it)
+static s32 s_scroll;            // strongest right stick seen since the last frame
+static int s_quiet;             // frames without a button before one counts again (kb_resume)
+static int s_polls;             // pad reads since the last HUD frame
+static u64 s_swallow;           // buttons still held when the console closed: not the game's until released
 
 typedef struct { u64 button; int key; } Binding;
 static Binding s_bind[16];
@@ -160,6 +173,23 @@ static void pad_buttons(u64 now, u64 edge) {
 void kb_end_update(void) { memset(s_trig_update, 0, sizeof s_trig_update); }
 bool kb_is_open(void) { return s_open; }
 
+bool kb_console_open(void) { return s_con; }
+void kb_console(bool on) {
+    if (on == s_con) return;
+    s_con = s_open = on;
+    s_latched[K_SHIFT] = 0;
+    s_unshift = false;
+    if (on && s_sel_row == 0) s_sel_row = 1, s_sel_col = 1;
+    if (!on && s_pressed >= 0) key_release(s_pressed), s_pressed = -1;
+    if (on) s_last_frame_tick = nnosGetSystemTick();
+    else s_swallow = s_prev;
+}
+/* the system keyboard was in front: no frame was drawn for as long as it was open, and what was pressed in it is over */
+void kb_resume(void) {
+    s_last_frame_tick = nnosGetSystemTick();
+    s_raw = 0, s_quiet = 15;
+}
+
 /* ------------------------------------------------------------ pad filter */
 
 static int pad_slot(u32 id) { return id < 8 ? (int)id : id == 0x20 ? 8 : 9; }
@@ -177,11 +207,21 @@ static int combo_bit(int i) {  // i-th (0/1) button of the combo
 void kb_filter_npad(void *state, u32 id) {
     NpadState *st = (NpadState *)state;
     PadState *p = &s_pad[pad_slot(id)];
+#ifdef ISAACLUA_DEBUG
+    /* remote control (src/remote.c): buttons the relay holds down count as pressed on the pad itself, so mods
+     * (Input.IsButtonPressed), bound keys and the keyboard combo see them too */
+    extern u32 remote_buttons(void);
+    st->buttons |= remote_buttons();
+#endif
     u64 b = st->buttons;
     s_raw |= b;
+    if (s_swallow) st->buttons = b &= ~s_swallow;
 
-    bool in_run = s_last_frame_tick && ms_since(s_last_frame_tick) < 250;
-    if (s_open && !in_run) s_open = false;
+    /* a single long frame (a command that loads a floor) is not a menu: the pads are not read during it either */
+    if (s_polls < 1000) s_polls++;
+    bool in_run = s_last_frame_tick && (ms_since(s_last_frame_tick) < 250 || (s_open && s_polls < 60));
+    if (s_open && !in_run) s_open = s_con = false;
+    if (s_con && abs(st->ry) > abs(s_scroll)) s_scroll = st->ry;
     if (s_mouse && !in_run) s_mouse = false;
     if (s_mouse && !s_open) {  // cursor: the stick is ours, the game sees an idle pad
         if (abs(st->lx) > abs(s_stick_x)) s_stick_x = st->lx;
@@ -190,9 +230,10 @@ void kb_filter_npad(void *state, u32 id) {
     bool all = (b & s_combo) == s_combo;
     if (all && !p->latched) {
         p->latched = true;
-        if (in_run && ms_since(s_last_toggle_tick) > 300) {
+        if (in_run && !s_con && ms_since(s_last_toggle_tick) > 300) {
             s_last_toggle_tick = nnosGetSystemTick();
             s_open = !s_open;
+            s_combo_held = 0;
             if (!s_open && s_pressed >= 0) key_release(s_pressed), s_pressed = -1;  // let go of a held key
         }
     }
@@ -242,10 +283,8 @@ void kb_filter_npad(void *state, u32 id) {
             autotest_next("no run for 5 minutes (stuck in a menu?)");
         }
     }
-    /* remote control (src/remote.c): buttons the relay holds down; outside a run its chunks run from here */
-    extern u32 remote_buttons(void);
+    /* outside a run the relay's chunks run from here */
     extern void isaaclua_remote_tick(bool render);
-    st->buttons |= remote_buttons();
     if (!in_run) isaaclua_remote_tick(false);
 #endif
 }
@@ -254,11 +293,12 @@ void kb_filter_npad(void *state, u32 id) {
 
 static void move_sel(int dr, int dc) {
     if (dr) {
+        int first = s_con ? 1 : 0;  // no F keys in the console
         /* keep roughly the same x when changing rows */
         int x = 0;
         for (int i = 0; i < s_sel_col; i++) x += kRows[s_sel_row][i].w;
         x += kRows[s_sel_row][s_sel_col].w / 2;
-        s_sel_row = (s_sel_row + dr + NROWS) % NROWS;
+        s_sel_row = first + (s_sel_row - first + dr + NROWS - first) % (NROWS - first);
         int acc = 0, n = row_len(s_sel_row);
         s_sel_col = n - 1;
         for (int i = 0; i < n; i++) {
@@ -318,25 +358,55 @@ static void draw_paper(float cx, float cy, float w, float h) {
 
 /* Readable on the Switch's 1280x720 panel: the font at whole-pixel scale 1 on whole-pixel positions
  * (fractional scales blur it), near-black ink on opaque paper, the selection bold and red. */
+static float screen_h(void) { return G.height ? (float)*G.height : 270.0f; }
+#define CON_ROW_H 13.0f
+#define CON_BOX_H ((NROWS - 1) * CON_ROW_H + 29.0f)
+float kb_console_top(void) { return __builtin_floorf(screen_h() - CON_BOX_H); }  // the console ends here
+
+static void draw_centered(const char *s, float W, float y, float bright) {
+    float x = __builtin_floorf((W - text_w(s, 1.0f)) / 2.0f);
+    draw_text(s, x + 1.0f, y + 1.0f, 1.0f, 0, 0, 0, 1.0f);
+    draw_text(s, x, y, 1.0f, bright, bright, bright, 1.0f);
+}
+
+/* console mode shows what a key types: small letters, and what Shift makes of the others */
+static const char *key_label(const Key *k, char one[2]) {
+    static const char plain[] = "`1234567890-=[]\\;',./", shifted[] = "~!@#$%^&*()_+{}|:\"<>?";
+    if (!s_con || k->label[1]) return k->label;
+    if (k->key >= 'A' && k->key <= 'Z') {
+        one[0] = (char)(k->key + (s_latched[K_SHIFT] ? 0 : 32));
+    } else {
+        const char *p = strchr(plain, k->label[0]);
+        if (!p || !s_latched[K_SHIFT] || k->key >= 256) return k->label;
+        one[0] = shifted[p - plain];
+    }
+    one[1] = 0;
+    return one;
+}
+
 static void draw_keyboard(void) {
-    float W = G.width ? *G.width : 480.0f, H = G.height ? *G.height : 270.0f;
-    const float unit = 13.0f, row_h = 16.0f, sc = 1.0f;  // unit: half a key
-    float box_h = NROWS * row_h + 22.0f, top = __builtin_floorf(H - box_h - 2.0f);
+    float W = G.width ? *G.width : 480.0f, H = screen_h();
+    const float unit = 13.0f, row_h = s_con ? CON_ROW_H : 16.0f, sc = 1.0f;  // unit: half a key
+    float box_h = s_con ? CON_BOX_H : NROWS * row_h + 22.0f, top = s_con ? kb_console_top() : __builtin_floorf(H - box_h - 2.0f);
     draw_paper(W / 2.0f, top + box_h / 2.0f, 418.0f, box_h);
-    const char *title = "Keyboard   A: press   B: close";
-    float tx0 = __builtin_floorf((W - text_w(title, sc)) / 2.0f);
-    draw_text(title, tx0 + 1.0f, top + 3.0f, sc, 0, 0, 0, 1.0f);
-    draw_text(title, tx0, top + 2.0f, sc, 0.7f, 0.7f, 0.7f, 1.0f);
-    float y = top + 15.0f;
-    for (int r = 0; r < NROWS; r++, y += row_h) {
+    if (s_con) {
+        draw_centered("A key  B erase  Y space  X system keyboard  + run  - close", W, top + 1.0f, 0.7f);
+        draw_centered("ZL last line  ZR complete  L R cursor  L3 shift  R3 font", W, top + 14.0f + (NROWS - 1) * CON_ROW_H, 0.7f);
+    } else {
+        draw_centered("Keyboard   A: press   B: close   hold + -: console", W, top + 2.0f, 0.7f);
+    }
+    float y = top + (s_con ? 14.0f : 15.0f);
+    for (int r = s_con ? 1 : 0; r < NROWS; r++, y += row_h) {
         int n = row_len(r), units = 0;
         for (int i = 0; i < n; i++) units += kRows[r][i].w;
         float x = (W - units * unit) / 2.0f;
         for (int i = 0; i < n; i++) {
             const Key *k = &kRows[r][i];
             float kw = k->w * unit;
+            char one[2];
+            const char *label = key_label(k, one);
             bool sel = r == s_sel_row && i == s_sel_col, on = kb_key_down(k->key);
-            float tx = __builtin_floorf(x + (kw - text_w(k->label, sc)) / 2.0f);
+            float tx = __builtin_floorf(x + (kw - text_w(label, sc)) / 2.0f);
             /* as the console: light letters with a black shadow (dark letters merge with the font's outline) */
             float cr = 1.0f, cg = 1.0f, cb = 1.0f;
             if (sel) cr = 1.0f, cg = 0.85f, cb = 0.2f;
@@ -348,8 +418,8 @@ static void draw_keyboard(void) {
                 draw_text("[", bx, y, sc, cr, cg, cb, 1.0f);
                 draw_text("]", ex, y, sc, cr, cg, cb, 1.0f);
             }
-            draw_text(k->label, tx + 1.0f, y + 1.0f, sc, 0, 0, 0, 1.0f);
-            draw_text(k->label, tx, y, sc, cr, cg, cb, 1.0f);
+            draw_text(label, tx + 1.0f, y + 1.0f, sc, 0, 0, 0, 1.0f);
+            draw_text(label, tx, y, sc, cr, cg, cb, 1.0f);
             x += kw;
         }
     }
@@ -358,8 +428,14 @@ static void draw_keyboard(void) {
 void kb_frame(void) {
     u64 now = s_raw, edge = now & ~s_prev;
     s_prev = now;
+    if (s_quiet) {  // the press that closed the system keyboard reaches the game as well, a frame or more later (HW)
+        s_quiet = now ? 15 : s_quiet - 1;
+        edge = 0;
+    }
     s_raw = 0;
+    s_polls = 0;
     s_last_frame_tick = nnosGetSystemTick();
+    s_swallow &= now;
     pad_buttons(now, edge);
 
     /* bound buttons */
@@ -374,6 +450,26 @@ void kb_frame(void) {
             key_release(s_bind[i].key);
     }
 
+    if (s_open && !s_con && (now & s_combo) == s_combo && s_last_toggle_tick) {  // + and - held on: the console
+        if (++s_combo_held == 30 && s_pressed < 0) key_press(s_pressed = 96);
+    }
+    if (s_unshift) s_latched[K_SHIFT] = 0, s_unshift = false;
+    if (s_con) {
+        static const struct { int bit, key; } kCon[] = {
+            {B_B, K_CON_ERASE}, {B_X, K_CON_SYSTEM}, {B_Y, 32}, {B_PLUS, 257}, {B_MINUS, 256}, {B_L, 263}, {B_R, 262},
+            {B_ZL, 265}, {B_ZR, 258}, {B_R3, K_CON_FONT},
+        };
+        for (size_t i = 0; i < sizeof kCon / sizeof *kCon; i++) {
+            if (edge & BIT(kCon[i].bit)) key_press(kCon[i].key);
+            else if (!(now & BIT(kCon[i].bit)) && s_down[kCon[i].key] && s_pressed != kCon[i].key) key_release(kCon[i].key);
+        }
+        if (edge & BIT(B_L3)) s_latched[K_SHIFT] = !s_latched[K_SHIFT];
+        if (s_scroll > 13000) key_press(K_CON_SCROLL_UP);
+        else key_release(K_CON_SCROLL_UP);
+        if (s_scroll < -13000) key_press(K_CON_SCROLL_DOWN);
+        else key_release(K_CON_SCROLL_DOWN);
+    }
+    s_scroll = 0;
     if (s_open) {
         u64 dirs = BIT(B_LEFT) | BIT(B_RIGHT) | BIT(B_UP) | BIT(B_DOWN) | BIT(B_SL_LEFT) | BIT(B_SL_RIGHT) |
                    BIT(B_SL_UP) | BIT(B_SL_DOWN);
@@ -393,7 +489,7 @@ void kb_frame(void) {
         int key = kRows[s_sel_row][s_sel_col].key;
         if (edge & BIT(B_A)) {
             if (key == K_MOUSE) {
-                s_open = false;
+                s_open = s_con = false;
                 s_mouse = true, s_mouse_armed = false;
                 s_mouse_on_tick = nnosGetSystemTick();
                 return;
@@ -404,10 +500,11 @@ void kb_frame(void) {
             } else {
                 key_press(key);
                 s_pressed = key;
+                if (s_con && key < 256) s_unshift = true;
             }
         }
         if (s_pressed >= 0 && !(now & BIT(B_A))) key_release(s_pressed), s_pressed = -1;
-        if (edge & BIT(B_B)) {
+        if (!s_con && (edge & BIT(B_B))) {
             s_open = false;
             if (s_pressed >= 0) key_release(s_pressed), s_pressed = -1;
         }
@@ -503,7 +600,21 @@ static char *trim(char *s) {
 char g_mod_language[8];
 float g_menu_scale;
 bool g_perf;  // isaaclua.ini perf = 1: frame timings on screen
-bool g_pc_screen = true;  // isaaclua.ini pc_screen: mods see PC's 480x270 screen (on unless "pc_screen = 0")
+static uint32_t parse_date(const char *v) {  // YYYYMMDD, also 2026-11-19; anything else: no date
+    char d[9];
+    int n = 0;
+    for (; *v; v++) {
+        if (*v == '-' || *v == '.') continue;
+        if (*v < '0' || *v > '9' || n == 8) return 0;
+        d[n++] = *v;
+    }
+    d[n] = 0;
+    uint32_t t = n == 8 ? (uint32_t)strtoul(d, NULL, 10) : 0, m = t / 100 % 100, day = t % 100;
+    return t >= 20000101u && m >= 1 && m <= 12 && day >= 1 && day <= 31 ? t : 0;
+}
+uint32_t g_daily_date;  // isaaclua.ini daily_date = YYYYMMDD: DAILY RUN is that day's (repplus_daily.inc), 0 = today's
+bool g_pc_screen;  // isaaclua.ini pc_screen = 1: mods see PC's 480x270 screen, drawing shrunk to 426x240 (off by default
+                   // since 1.0.15, Egor: mod drawing came out smaller than the game's own HUD; PC mods read the real size)
 /* isaaclua.ini errors = 1: mod errors and warnings on screen (always in errors.log). Off by default in the
  * release (Egor, 1.0.0: players should not see them), on in the debug build */
 #ifdef ISAACLUA_DEBUG
@@ -560,6 +671,23 @@ void kb_load_config(void) {
                 extern bool g_autotest_shots;
                 g_autotest_shots = !(strcmp(v, "0") == 0 || strcasecmp(v, "off") == 0 || strcasecmp(v, "false") == 0);
 #endif
+            } else if (strcasecmp(k, "game_speed_fix") == 0) {  // main.c hk_isaac_render
+                extern u8 isaaclua_speed_fix;
+                isaaclua_speed_fix = !(strcmp(v, "0") == 0 || strcasecmp(v, "off") == 0 || strcasecmp(v, "false") == 0);
+            } else if (strcasecmp(k, "gpu_overlap") == 0) {  // overlap.c
+                extern u8 g_gpu_overlap;
+                g_gpu_overlap = strcmp(v, "2") == 0 ? 2 : strcmp(v, "0") == 0 || strcasecmp(v, "off") == 0 || strcasecmp(v, "false") == 0 ? 0 : 1;
+            } else if (strcasecmp(k, "triple_buffer") == 0) {  // overlap.c
+                extern u8 g_triple_buffer;
+                g_triple_buffer = !(strcmp(v, "0") == 0 || strcasecmp(v, "off") == 0 || strcasecmp(v, "false") == 0);
+            } else if (strcasecmp(k, "mod_shaders") == 0) {  // shader.c
+                isaaclua_mod_shaders = !(strcmp(v, "0") == 0 || strcasecmp(v, "off") == 0 || strcasecmp(v, "false") == 0);
+            } else if (strcasecmp(k, "lua_heap") == 0) {  // main.c lua_start, luaheap.c
+                extern u8 isaaclua_lua_heap;
+                isaaclua_lua_heap = !(strcmp(v, "0") == 0 || strcasecmp(v, "off") == 0 || strcasecmp(v, "false") == 0);
+            } else if (strcasecmp(k, "daily_date") == 0) {
+                g_daily_date = parse_date(v);
+                if (!g_daily_date) snprintf(msg, sizeof msg, "isaaclua.ini: bad daily_date %s", v), overlay_add(msg, OVERLAY_WARN);
             } else if (strcasecmp(k, "pc_screen") == 0) {
                 g_pc_screen = strcmp(v, "1") == 0 || strcasecmp(v, "on") == 0 || strcasecmp(v, "true") == 0;
             } else if (strcasecmp(k, "errors") == 0) {

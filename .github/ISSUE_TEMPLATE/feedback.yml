@@ -1,0 +1,36 @@
+name: Отзыв или идея / Feedback or idea
+description: Мод работает, вопрос, пожелание / A mod that works, a question, a wish
+title: "[отзыв / feedback] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Можно писать по-русски. Если что-то сломалось, лучше выбери форму «Проблема»: в ней сказано, какие файлы приложить.
+        English is fine too. If something is broken, please use the bug report form: it lists the files to attach.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: О чём / What it is about
+      options:
+        - Мод работает / A mod works
+        - Идея или пожелание / An idea or a wish
+        - Вопрос / A question
+        - Отзыв о Repentance+ / Feedback on Repentance+
+        - Другое / Something else
+    validations:
+      required: true
+  - type: textarea
+    id: text
+    attributes:
+      label: Текст / Your message
+      description: Если о моде, укажи его название или ссылку на Workshop / If it is about a mod, give its name or Workshop link
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия isaaclua, если знаешь / isaaclua version, if you know it
+      placeholder: isaaclua v1.0.118
+    validations:
+      required: false

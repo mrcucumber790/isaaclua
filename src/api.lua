@@ -65,33 +65,11 @@ local function sym(name)
   if f == nil then f = C.sym(name) or false; symcache[name] = f end
   return f
 end
--- a Lua function calling an exported game function, or reporting `what` once and returning `default`
--- A method (sig "?p...") called with no object returns `default`: mods load at boot, before the Game
--- exists, and on PC the same calls see an empty game
-local function native(mangled, sig, what, default)
-  local method = sig:sub(2, 2) == "p"
-  -- a bad argument (a nil Vector...) is reported at the mod's line, with the API name
-  local function fail(e) error(what .. ": " .. (tostring(e):gsub("^[^:]*:%d+: ", "")), 3) end
-  local f  -- resolved on the first call (the symbol table is ready once the game runs)
-  return function(this, ...)
-    if not f then
-      f = sym(mangled)
-      if not f then C.missing(what); return default end
-    end
-    if method and this == nil then return default end
-    local ok, r = pcall(call, f, sig, this, ...)
-    if not ok then fail(r) end
-    return r
-  end
-end
+-- native(mangled, sig, what, default): a function calling an exported game function, or reporting `what` once and
+-- returning `default` (native.c native_fn)
+local native = C.native
 -- the exported function if this build has it, else the Lua stand-in (same arguments)
-local function native_or(mangled, sig, fallback)
-  return function(...)
-    local f = sym(mangled)
-    if not f then return fallback(...) end
-    return call(f, sig, ...)
-  end
-end
+local native_or = C.native_or
 -- stand-ins for names the loader does not have; listed in the registry (weak) so test/apichk can tell them apart
 debug.getregistry()["isaaclua.stubs"] = setmetatable({}, {__mode = "k"})
 local function stub(what, default)
@@ -140,7 +118,7 @@ local O = {
 }
 
 local wrap_item  -- ItemConfig::Item* -> proxy (below)
-local function gp() return C.gameptr() end
+local gp = C.gameptr
 local function roomp() return peek(C.gameptr(), O.Game_Room, "p") end
 if C.roomptr then roomp = C.roomptr end
 
@@ -160,7 +138,7 @@ do
   local by_type = {[1] = "EntityPlayer", [2] = "EntityTear", [3] = "EntityFamiliar", [4] = "EntityBomb",
     [5] = "EntityPickup", [7] = "EntityLaser", [8] = "EntityKnife", [9] = "EntityProjectile", [1000] = "EntityEffect"}
   local function class_name(t) return by_type[t] or (npc_type(t) and "EntityNPC") or "Entity" end
-  local classes, initial = {}, {}
+  local classes, initial, globals = {}, {}, {}
   for _, name in ipairs({"Entity", "EntityPlayer", "EntityNPC", "EntityPickup", "EntityEffect", "EntityTear",
                          "EntityFamiliar", "EntityBomb", "EntityLaser", "EntityKnife", "EntityProjectile"}) do
     local idx = base  -- (a mod's override calls it as its old __index: C directly, no Lua frame)
@@ -173,10 +151,15 @@ do
     end})
     classes[name], initial[name] = cls, idx
     _G[name] = setmetatable({}, {__class = cls, __index = function(t, k)
-      local f = function(e, ...) return e[k](e, ...) end
+      local f = function(e, ...)
+        -- (Entity:Die() on the class itself would forward to this function for ever)
+        if e == nil or globals[e] then error("bad argument #1 to '" .. tostring(k) .. "' (" .. name .. " expected, got " .. type(e) .. ")", 2) end
+        return e[k](e, ...)
+      end
       rawset(t, k, f)
       return f
     end})
+    globals[_G[name]] = true
   end
   -- after each mod loads: a replaced __index puts the entities' lookup through the class tables
   local overridden = false
@@ -219,14 +202,8 @@ end
 
 local ptr = C.ptr   -- engine pointer of a live entity, nil if gone
 
--- GetData(): a table per entity, kept while the entity lives (same pointer and seed)
-local entdata = {}
-function EM.GetData(e)
-  local h = GetPtrHash(e)
-  local d = entdata[h]
-  if not d or d.seed ~= e.InitSeed then d = {seed = e.InitSeed, t = {}}; entdata[h] = d end
-  return d.t
-end
+-- GetData(): a table per entity, kept while the entity lives (same pointer and seed): api.c l_ent_data
+EM.GetData = core.game.EntData
 
 EG.Price = function(e) if e.Type == 5 then return peek(ptr(e), O.Pickup_Price, "i32") end end
 ES.Price = function(e, v) if e.Type == 5 then poke(ptr(e), O.Pickup_Price, "i32", v) end end
@@ -234,13 +211,23 @@ EG.OptionsPickupIndex = function(e) if e.Type == 5 then return peek(ptr(e), O.Pi
 function EM.IsShopItem(e) return e.Type == 5 and (e.Price or 0) ~= 0 end
 
 ---------------------------------------------------------------- EntityPlayer
+-- an index into one of the game's own arrays of n: nil outside of it (the memory behind it is something else), an error for 1.5 as on PC
+local function index(v, n)
+  v = v or 0
+  local i = math.tointeger(v) or error("number has no integer representation", 3)
+  return i >= 0 and i < n and i or nil
+end
 local function player_i32(e, o) return peek(ptr(e), o, "i32") or 0 end
-function EM.GetTrinket(e, slot) return player_i32(e, O.Player_Trinkets + 4 * (slot or 0)) end
+function EM.GetTrinket(e, slot)
+  slot = index(slot, 2)
+  return slot and player_i32(e, O.Player_Trinkets + 4 * slot) or 0
+end
 -- pockets: {id, kind} x 4, kind 1 card, 0 pill
 local function pocket(e, slot, kind)
   local p = ptr(e)
-  if not p then return 0 end
-  local base = O.Player_Pockets + 8 * (slot or 0)
+  slot = index(slot, 4)
+  if not p or not slot then return 0 end
+  local base = O.Player_Pockets + 8 * slot
   if peek(p, base + 4, "i32") ~= kind then return 0 end
   return peek(p, base, "i32")
 end
@@ -278,10 +265,12 @@ end
 
 -- one metatable per config class: fields = {name = {offset, type} or function(p)}
 local function config_class(cls, fields, methods)
+  local CONFIG_TYPES = {i32 = 0, u32 = 1, i16 = 2, u8 = 3, b = 4, i64 = 5}  -- native.c l_config_index
+  for k, f in pairs(fields) do
+    if type(f) == "table" and CONFIG_TYPES[f[2]] then fields[k] = f[1] << 4 | CONFIG_TYPES[f[2]] end
+  end
   local mt = {}
-  function mt.__index(t, k)
-    local m = methods[k]
-    if m then return m end
+  mt.__index = C.config_index(methods, fields, function(t, k)  -- strings, functions and unknown names
     local f = fields[k]
     local p = rawget(t, "_p")
     if type(f) == "table" then return peek(p, f[1], f[2]) end
@@ -291,14 +280,16 @@ local function config_class(cls, fields, methods)
       return v
     end
     C.missing(cls .. "." .. tostring(k))
-  end
+  end)
   local cache = {}
-  return function(p)
+  local function wrap(p)
     if not p then return nil end
     local w = cache[p]
     if not w then w = setmetatable({_p = p}, mt); cache[p] = w end
     return w
   end
+  getters[wrap] = cache
+  return wrap
 end
 
 local item_methods = {}
@@ -319,7 +310,12 @@ wrap_item = config_class("ItemConfigItem", {
   ChargeType = {0xb0, "i32"}, Special = {0xb4, "b"}, PassiveCache = {0xb5, "b"}, AddCostumeOnPickup = {0xb6, "b"},
   Hidden = {0xb7, "b"}, Persistent = {0xb8, "b"}, PersistentEffect = {0xb8, "b"}, ClearEffectsOnRemove = {0xb9, "b"}, Tags = {0xc0, "i64"},
   Quality = {0xc8, "i32"}, CraftingQuality = {0xcc, "i32"}, InitCharge = {0xd0, "i32"},
-  Costume = function(p) return {ID = peek(p, 0x80, "i32"), Anm2Path = peek(p, 0x88, "str")} end,
+  -- ItemConfig.Costume (PC +0x68..): ID, Anm2Path, Priority, flags, colours in PC's order up to ChargeType +0xb0
+  Costume = function(p)
+    return {ID = peek(p, 0x80, "i32"), Anm2Path = peek(p, 0x88, "str"), Priority = peek(p, 0xa0, "i32"),
+      HasOverlay = peek(p, 0xa4, "b"), IsFlying = peek(p, 0xa5, "b"), HasSkinAlt = peek(p, 0xa6, "b"),
+      SkinColor = peek(p, 0xa8, "i32"), OverwriteColor = peek(p, 0xac, "b")}
+  end,
   Discharged = function() return false end,
 }, item_methods)
 
@@ -349,11 +345,25 @@ local function list(o, wrap, get)
   local n = vec_size(itemconfig_p(), o)
   return setmetatable({Size = n, Get = function(_, i) return wrap(get(itemconfig_p(), i)) end}, {__len = function() return n end})
 end
-function config:GetCollectible(id) return wrap_item(getters.collectible(itemconfig_p(), id)) end
-function config:GetTrinket(id) return wrap_item(getters.trinket(itemconfig_p(), id & 0x7fff)) end
-function config:GetNullItem(id) return wrap_item(getters.null(itemconfig_p(), id)) end
-function config:GetCard(id) return wrap_card(getters.card(itemconfig_p(), id)) end
-function config:GetPillEffect(id) return wrap_pill(getters.pill(itemconfig_p(), id)) end
+-- resolved on the first call (the symbol table is ready once the game runs), then the C function takes its place
+-- (unless a mod put its own there)
+do
+  local function getter(name, mangled, kind, wrap, mask)
+    local function first(self, id)
+      local f = sym(NSK .. IC .. mangled)
+      if not f then return wrap(getters[kind](itemconfig_p(), id & mask)) end
+      local fn = C.config_get(f, O.Manager_ItemConfig, getters[wrap], wrap, mask)
+      if rawget(config, name) == first then config[name] = fn end
+      return fn(self, id)
+    end
+    config[name] = first
+  end
+  getter("GetCollectible", "14GetCollectibleEi", "collectible", wrap_item, -1)
+  getter("GetTrinket", "10GetTrinketEi", "trinket", wrap_item, 0x7fff)
+  getter("GetNullItem", "11GetNullItemEi", "null", wrap_item, -1)
+  getter("GetCard", "7GetCardEi", "card", wrap_card, -1)
+  getter("GetPillEffect", "13GetPillEffectENS_11ePillEffectE", "pill", wrap_pill, -1)
+end
 function config:GetCollectibles() return list(0x0, wrap_item, getters.collectible) end
 function config:GetTrinkets() return list(0x18, wrap_item, getters.trinket) end
 function config:GetNullItems() return list(0x30, wrap_item, getters.null) end
@@ -378,18 +388,31 @@ function Isaac.GetItemConfig() return config end
 -- PC (isaac-ng.exe 0x80be40 trinkets, 0x80bfc0 pills, 0x80bf50 cards): walk the list from its end, so the last
 -- entry with that name wins (a mod's card over a vanilla one). Cards are found by the hud="" string (+0x38,
 -- HudAnim), not by name=""
-local function find_by_name(list_fn, name, off)
+-- mods ask by name inside their callbacks, every frame: answers are kept per list while its size stays the same
+-- (the configs are loaded once, at boot; a list that has grown starts over)
+local find_by_name
+do
+local by_name_cache = {}
+function find_by_name(list_fn, name, off)
   local l = list_fn(config)
-  for i = l.Size - 1, 1, -1 do
+  local size = l.Size
+  local c = by_name_cache[list_fn]
+  if not c or c.size ~= size then c = {size = size, ids = {}}; by_name_cache[list_fn] = c end
+  local known = name ~= nil and c.ids[name]
+  if known then return known end
+  local r = -1
+  for i = size - 1, 1, -1 do
     local it = l:Get(i)
     if it then
       local p = rawget(it, "_p")
       if off then
-        if peek(p, off, "str") == name then return it.ID end
-      elseif it.Name == name or peek(p, 0x8, "str") == name then return it.ID end
+        if peek(p, off, "str") == name then r = it.ID; break end
+      elseif it.Name == name or peek(p, 0x8, "str") == name then r = it.ID; break end
     end
   end
-  return -1
+  if name ~= nil and size > 0 then c.ids[name] = r end
+  return r
+end
 end
 function Isaac.GetItemIdByName(n) return find_by_name(config.GetCollectibles, n) end
 function Isaac.GetTrinketIdByName(n) return find_by_name(config.GetTrinkets, n) end
@@ -423,7 +446,6 @@ function Isaac.GetCostumeIdByPath(path)
   return -1
 end
 function Isaac.GetChallenge() return peek(gp(), O.Game_Challenge, "i32") or 0 end
-Isaac.Explode = stub("Isaac.Explode")
 
 ---------------------------------------------------------------- Level / Room / Game
 local level = {}
@@ -562,6 +584,11 @@ function desc_mt.__index(t, k)
   if bit then return ((peek(p, O.Desc_Flags, "u32") or 0) & bit) ~= 0 end
   C.missing("RoomDescriptor." .. tostring(k))
 end
+do  -- the number fields in C (StageAPI, MinimapAPI and Epiphany read descriptors all the time), the rest by the function above
+  local TY, fields = {i32 = 0, u32 = 1, i16 = 2, u8 = 3}, {}  -- native.c push_field
+  for k, f in pairs(DESC_FIELDS) do if TY[f[2]] then fields[k] = f[1] << 4 | TY[f[2]] end end
+  desc_mt.__index = C.config_index({}, fields, desc_mt.__index)
+end
 -- writes reach the descriptor (each GetRoomByIdx call makes a new wrapper, so a stored value would be lost):
 -- Data / OverrideData take another descriptor's Data (desc.Data = other.Data, as PC mods swap layouts)
 function desc_mt.__newindex(t, k, v)
@@ -580,11 +607,7 @@ function desc_mt.__newindex(t, k, v)
   rawset(t, k, v)
 end
 -- a descriptor the engine hands back before the level exists (mod load) can point at unmapped memory: use the empty one
-local function wrap_desc(p)
-  if not p then return nil end
-  if not C.mem_ok(p, 0x100) then p = empty_desc end
-  return setmetatable({_p = p}, desc_mt)
-end
+local wrap_desc = C.wrapper(desc_mt, empty_desc, 0x100)
 local get_room_by_idx = native(NSK .. "5Level12GetRoomByIdxEii", "ppii", "Level.GetRoomByIdx")
 function level:GetRoomByIdx(idx, dim) return wrap_desc(get_room_by_idx(gp(), idx, dim or -1) or empty_desc) end
 local cur_desc = native(NS .. "5Level18GetCurrentRoomDescEv", "pp", "Level.GetCurrentRoomDesc")
@@ -607,7 +630,9 @@ local has_mirror = native(NSK .. "5Level18HasMirrorDimensionEv", "bp", "Level.Ha
 function room:IsMirrorWorld() return level:GetDimension() == 1 and has_mirror(gp()) end
 function room:GetType() return peek(roomp(), O.Room_Type, "i32") or 0 end
 -- Repentance+ API: 1.7.9b has no water reflection pass, every render is a normal one
-function room:GetRenderMode() return RenderMode.RENDER_NORMAL end
+-- PC Room +0x12bc, Switch +0x1a54 (right before the enemy counts on both; the entities' Render compares it with 5,
+-- RENDER_WATER_REFLECT): over water the game draws entities more than once and mods skip the extra passes by it
+function room:GetRenderMode() return peek(roomp(), 0x1a54, "i32") or RenderMode.RENDER_NORMAL end
 function room:GetGridWidth() return peek(roomp(), O.Room_Width, "i32") or 0 end
 function room:GetGridHeight() return peek(roomp(), O.Room_Height, "i32") or 0 end
 function room:GetGridSize() local r = roomp(); return r and peek(r, O.Room_Width, "i32") * peek(r, O.Room_Height, "i32") or 0 end
@@ -629,9 +654,15 @@ do
   end
 end
 function room:GetBackdropType() return peek(roomp(), 0x1fe0 + 0x1d0, "i32") or 0 end  -- Backdrop at Room+0x1fe0, type +0x1d0
--- inner corners of the room (PC: 60,140 and 580,420 in a 1x1 room)
-function room:GetTopLeftPos() return self:GetGridPosition(self:GetGridWidth() + 1) - Vector(20, 20) end
-function room:GetBottomRightPos() return self:GetGridPosition(self:GetGridSize() - self:GetGridWidth() - 2) + Vector(20, 20) end
+-- inner corners of the room (60,140 and 580,420 in a 1x1 room): fields Room::Init fills, PC +0x14 / +0x1c, Switch
+-- +0x1c / +0x24. The narrow shapes (IH, IV, IIH, IIV) have their own, inside the walls of the corridor
+function room:GetTopLeftPos() return peek(roomp(), 0x1c, "vec") or Vector(0, 0) end
+function room:GetBottomRightPos() return peek(roomp(), 0x24, "vec") or Vector(0, 0) end
+-- LavaIntensity PC +0x7624 -> +0x7fa0 (GridEntity_Pit::Update), pickup vision flag PC +0x7778 -> +0x8160 (set when a
+-- pickup appears or goes, Room::Update looks for them again); DeliriumDistance is the room descriptor's
+function room:GetLavaIntensity() return peek(roomp(), 0x7fa0, "f32") or 0 end
+function room:InvalidatePickupVision() poke(roomp(), 0x8160, "u8", 1) end
+function room:GetDeliriumDistance() return peek(peek(roomp(), O.Room_Desc, "p"), 0xf8, "i32") or 0 end
 function room:GetBossID() return peek(roomp(), O.Room_BossId, "i32") or 0 end
 -- Room:SetRedHeartDamage: PC Room _redHeartDamage +0x120c; Switch Entity_Player::TakeDamage sets Room+0x1940 = 1
 -- right after Level::SetRedHeartDamage (0x2a7ec4)
@@ -696,8 +727,8 @@ function grid_mt:Update()
   if update_slot then call(peek(vt, 8 * update_slot, "p"), "_p", p) end
 end
 end
-function grid_mt:GetType() return peek(rawget(self, "_p"), O.Grid_Type, "i32") end
-function grid_mt:GetVariant() return peek(rawget(self, "_p"), 0xc, "i32") end
+grid_mt.GetType = C.field_get(O.Grid_Type << 4)  -- in C (0 = i32): StageAPI and Epiphany ask every cell every update
+grid_mt.GetVariant = C.field_get(0xc << 4)
 -- PC GridEntity::SetType (0x6dad50) / SetVariant (0x705cd0) only store the field (PC +4/+8, Switch +8/+0xc)
 function grid_mt:SetType(t) poke(rawget(self, "_p"), O.Grid_Type, "i32", math.floor(t)) end
 function grid_mt:SetVariant(v) poke(rawget(self, "_p"), 0xc, "i32", math.floor(v)) end
@@ -708,16 +739,17 @@ function grid_mt:GetSaveState()
     Initialized = peek(p, 0x20, "b"), VariableSeed = peek(p, 0x24, "u32")}
 end
 function grid_mt:GetGridIndex() return rawget(self, "_i") end
-function grid_mt:ToPressurePlate() return nil end
 do
   local X = {sprite = debug.getregistry()["isaaclua.grid_sprite"]}
   function grid_mt:GetSprite() return X.sprite(rawget(self, "_p")) end
   -- To<class>: the grid itself when it is of that type (one proxy class for all of them)
   X.to = {ToPit = "GRID_PIT", ToRock = "GRID_ROCK", ToPoop = "GRID_POOP", ToSpikes = "GRID_SPIKES",
-    ToTNT = "GRID_TNT", ToWall = "GRID_WALL", ToWeb = "GRID_SPIDERWEB", ToStatue = "GRID_STATUE"}
+    ToTNT = "GRID_TNT", ToPressurePlate = "GRID_PRESSURE_PLATE", ToWall = "GRID_WALL", ToWeb = "GRID_SPIDERWEB", ToStatue = "GRID_STATUE"}
   for m, t in pairs(X.to) do
     grid_mt[m] = function(self) return self:GetType() == GridEntityType[t] and self or nil end
   end
+  -- PC casts by class: GRID_SPIKES_ONOFF is a GridEntity_Spikes too (Switch CreateGridEntity 0x37fc50)
+  function grid_mt:ToSpikes() local t = self:GetType() return (t == 8 or t == 9) and self or nil end
   function grid_mt:ToRock()
     local t = self:GetType()
     for _, n in ipairs({"GRID_ROCK", "GRID_ROCKT", "GRID_ROCK_BOMB", "GRID_ROCK_ALT", "GRID_ROCK_SS", "GRID_ROCK_SPIKED",
@@ -738,20 +770,7 @@ do
     if self:ToPit() then X.bridge(rawget(self, "_p"), src and rawget(src, "_p") or nil) end
   end
 end
-function room:GetGridEntity(i)
-  local g
-  if C.grid_at then  -- (FF and StageAPI walk the whole grid every update)
-    g = C.grid_at(i)
-  else
-    local r = roomp()
-    if not r or i < 0 or i >= self:GetGridSize() then return nil end
-    g = peek(r, O.Room_Grid + 8 * i, "p")
-  end
-  if not g then return nil end
-  local w = grid_cache[g]
-  if not w or rawget(w, "_i") ~= i then w = setmetatable({_p = g, _i = i}, grid_mt); grid_cache[g] = w end
-  return w
-end
+room.GetGridEntity = C.grid_get(grid_cache, grid_mt)  -- (FF and StageAPI walk the whole grid every update)
 function room:GetGridEntityFromPos(pos) return self:GetGridEntity(self:GetGridIndex(pos)) end
 local spawn_grid = native(NS .. "4Room15SpawnGridEntityEiNS_15eGridEntityTypeEjji", "bpiiuui", "Room.SpawnGridEntity", false)
 function room:SpawnGridEntity(i, gtype, variant, seed, vardata)
@@ -779,7 +798,10 @@ local grid_index = native_or(NSK .. "4Room12GetGridIndexERKN4KAGE4Math7Vector2E"
   return y * w + x
 end)
 function room:GetGridIndex(pos) return grid_index(roomp(), pos) end
-function room:GetGridPath(i) return peek(roomp(), O.Room_GridPath + 4 * i, "u32") or 0 end
+function room:GetGridPath(i)
+  i = index(i, 448)  -- (28 x 16, the largest room)
+  return i and peek(roomp(), O.Room_GridPath + 4 * i, "u32") or 0
+end
 function room:WorldToScreenPosition(pos) return Isaac.WorldToScreen(pos) end
 local mirrored = native(NSK .. "4Room19UseMirroredGraphicsEv", "bp", "Room.IsMirrorWorld", false)
 function room:IsMirrorWorld() return mirrored(roomp()) end
@@ -840,6 +862,19 @@ setmetatable(game, {__index = function(_, k)
   if f then return f() end
   -- Game has no other fields on PC: an unknown name is a method, which reports itself and returns nil
   return stub("Game." .. tostring(k))
+end, __newindex = function(t, k, v)
+  -- PC registers TimeCounter as writable data (0x809d40) and gives these others a setter (0x7fabf0, 0x705fc0, 0x7fab70,
+  -- 0x7a8060): the value goes to the game. Kept in this table, it hid the engine's field for good: Da Rules holds the clock
+  -- while its menu is open, and every mod read that one TimeCounter until the game was restarted (Lil Timer stood still).
+  local o = k == "TimeCounter" and O.Game_TimeCounter or k == "Challenge" and O.Game_Challenge
+    or k == "BossRushParTime" and O.Game_BossRushParTime or k == "BlueWombParTime" and O.Game_BlueWombParTime
+  if o then
+    local n = math.tointeger(v)
+    if not n then error("bad value for Game." .. k .. " (integer expected, got " .. tostring(v) .. ")", 2) end
+    poke(gp(), o, "i32", n)
+  elseif k == "ScreenShakeOffset" then poke(gp(), 0x24f9b0, "vec", v)
+  elseif k == "Difficulty" then error("no writable variable 'Difficulty'", 2)  -- a getter only (0x58c010)
+  else rawset(t, k, v) end
 end})
 do
 local shake = native(NS .. "4Game11ShakeScreenEi", "_pi", "Game.ShakeScreen")
@@ -908,13 +943,16 @@ do
 end
 do
   local show_halluc = native(NS .. "4Game17ShowHallucinationEiNS_8Backdrop9eBackdropE", "_pii", "Game.ShowHallucination")
-  function game:ShowHallucination(frames, backdrop) show_halluc(gp(), frames or 0, backdrop or 0) end
+  function game:ShowHallucination(frames, backdrop) show_halluc(gp(), frames or 0, backdrop or BackdropType.NUM_BACKDROPS) end
 end
 
 local seeds = {}
 function seeds:GetStartSeed() return peek(gp(), O.Game_Seeds + 4, "u32") or 0 end
 function seeds:IsCustomRun() return (peek(gp(), O.Game_Seeds, "u8") or 0) ~= 0 end
-function seeds:GetStageSeed(stage) return peek(gp(), O.Game_Seeds + 0x18 + 4 * stage, "u32") or 0 end
+function seeds:GetStageSeed(stage)
+  stage = index(stage, 14)
+  return stage and peek(gp(), O.Game_Seeds + 0x18 + 4 * stage, "u32") or 0
+end
 -- std::set<eSeedEffect> at Seeds+0x58: red-black tree, root at +0x60, node {left, right, parent, color, value +0x1c}
 function seeds:HasSeedEffect(effect)
   local n = peek(gp(), O.Game_Seeds + 0x60, "p")
@@ -962,8 +1000,18 @@ local IP = NS .. "8ItemPool"
 -- the game's own call: GetCollectible(pool, seed, flags, default), flag 1 = keep the item in the pool
 local pool_get_coll = native(IP .. "14GetCollectibleENS0_13eItemPoolTypeEjjNS_16eCollectibleTypeE", "ipiuui",
                              "ItemPool.GetCollectible", 0)
-function itempool:GetCollectible(t, decrease, seed, def)
-  return pool_get_coll(poolp(), t or 0, seed or math.random(1, 0x7fffffff), decrease and 0 or 1, def or 0)
+function itempool:GetCollectible(t, decrease, seed, def, backup)
+  if not REPENTANCE_PLUS then
+    return pool_get_coll(poolp(), t or 0, seed or math.random(1, 0x7fffffff), decrease and 0 or 1, def or 0)
+  end
+  -- REP+ (its main.lua): backupPool, -1 by default, is the pool to ask when this one is empty (see rp_empty_pool)
+  backup = math.tointeger(backup or -1) or -1
+  if backup < 0 or backup > 30 then backup = -1 end
+  local before = C.repplus("backup", backup)
+  local ok, r = pcall(pool_get_coll, poolp(), t or 0, seed or math.random(1, 0x7fffffff), decrease and 0 or 1, def or 0)
+  C.repplus("backup", before)
+  if not ok then error(r, 2) end
+  return r
 end
 local pool_get_trinket = native(IP .. "10GetTrinketEb", "ipb", "ItemPool.GetTrinket", 0)
 function itempool:GetTrinket(dont_advance) return pool_get_trinket(poolp(), dont_advance) end
@@ -1020,15 +1068,9 @@ if C.has_query_radius and C.has_query_radius() then
   function Isaac.FindInRadius(pos, radius, partitions) return engine(pos, radius, partitions) end
 end
 Isaac.FindInRadius_engine = nil
-local function count_enemies(boss_only)
-  local n = 0
-  for _, e in ipairs(Isaac.GetRoomEntities()) do
-    if npc_type(e.Type) and not e:IsDead() and (not boss_only or e:IsBoss()) then n = n + 1 end
-  end
-  return n
-end
-function Isaac.CountEnemies() return count_enemies(false) end
-function Isaac.CountBosses() return count_enemies(true) end
+-- PC 0x80d300 / 0x80d330: the room's own counters
+function Isaac.CountEnemies() return room:GetAliveEnemiesCount() end
+function Isaac.CountBosses() return room:GetAliveBossesCount() end
 -- Room::WorldToScreenPosition = GetRenderPosition(pos) + Room render scroll offset + screen shake; the
 -- render position is without the last two (rooms bigger than the Switch's screen scroll, greed mode)
 function Isaac.WorldToRenderPosition(pos)
@@ -1056,7 +1098,13 @@ local function switch_ctrl(ctrl)
   end
   return -1
 end
-function Input.GetActionValue(action, ctrl) return action_value(C.managerptr(), action, switch_ctrl(ctrl), nil) end
+function Input.GetActionValue(action, ctrl)
+  if action > 15 then  -- the Switch numbers the menu actions 3 lower (api.c, api_action_to_switch)
+    if action < 19 or action > 26 then return 0.0 end
+    action = action - 3
+  end
+  return action_value(C.managerptr(), action, switch_ctrl(ctrl), nil)
+end
 
 -- Move actions (left stick). The Switch stick is analog and the game reports a move action "pressed"
 -- from a small push, so a stick that drifts a little reads as walking: GoodTrip then hides its map
@@ -1065,7 +1113,6 @@ function Input.GetActionValue(action, ctrl) return action_value(C.managerptr(), 
 -- Mod Config Menu also steps through its pages with them: on PC from a d-pad or keys; on the Switch
 -- stick, "down" a little sideways would also read as left/right and change the option under the cursor,
 -- so for MCM a move action counts only along the stick's main axis.
-local FOUR_WAY = {["Mod Config Menu"] = true, ["Mod Config Menu (Standalone)"] = true}
 local MOVE_AXIS = {[0] = {0, 1, 2, 3}, [1] = {0, 1, 2, 3}, [2] = {2, 3, 0, 1}, [3] = {2, 3, 0, 1}}
 local MOVE_DEADZONE = 0.5
 local native_pressed, native_triggered = Input.IsActionPressed, Input.IsActionTriggered
@@ -1073,7 +1120,7 @@ local function move_pressed(action, ctrl)
   if not native_pressed(action, ctrl) then return false end
   local v = Input.GetActionValue
   if v(action, ctrl) < MOVE_DEADZONE then return false end
-  if running_mod and FOUR_WAY[running_mod.Name] then
+  if C.four_way() then
     local ax = MOVE_AXIS[action]
     return math.max(v(ax[1], ctrl), v(ax[2], ctrl)) >= math.max(v(ax[3], ctrl), v(ax[4], ctrl))
   end
@@ -1092,13 +1139,37 @@ local function move_edge(action, ctrl)
   end
   return st[2] and not st[3]
 end
-function Input.IsActionPressed(action, ctrl)
-  if MOVE_AXIS[action] then return move_pressed(action, ctrl) end
-  return native_pressed(action, ctrl)
+-- The stick gives the menu directions (20-23) as well as the move actions. A mod that reads both (Mod Config Menu) gets
+-- the stick from the move actions above, filtered, and only the d-pad from the menu ones: else a push down a little
+-- sideways would change the option again, or one push would count twice (the two cross their dead zones apart).
+local function stick_moves(ctrl)
+  local v = Input.GetActionValue
+  return v(0, ctrl) > 0 or v(1, ctrl) > 0 or v(2, ctrl) > 0 or v(3, ctrl) > 0
 end
-function Input.IsActionTriggered(action, ctrl)
-  if MOVE_AXIS[action] then return move_edge(action, ctrl) end
-  return native_triggered(action, ctrl)
+local MENU_DIR = {[20] = true, [21] = true, [22] = true, [23] = true}
+do
+  local function action_pressed(action, ctrl)
+    if MOVE_AXIS[action] then return move_pressed(action, ctrl) end
+    if MENU_DIR[action] and C.four_way() and stick_moves(ctrl) then return false end
+    return native_pressed(action, ctrl)
+  end
+  local function action_triggered(action, ctrl)
+    if MOVE_AXIS[action] then return move_edge(action, ctrl) end
+    if MENU_DIR[action] and C.four_way() and stick_moves(ctrl) then return false end
+    return native_triggered(action, ctrl)
+  end
+  -- one press counts for one of the controller indexes 0-4 a mod goes through (api.c, input_once)
+  local input_once = C.game.input_once
+  function Input.IsActionPressed(action, ctrl)
+    local r = action_pressed(action, ctrl)
+    if r and ctrl then return input_once(action, ctrl, false) end
+    return r
+  end
+  function Input.IsActionTriggered(action, ctrl)
+    local r = action_triggered(action, ctrl)
+    if r and ctrl then return input_once(action, ctrl, true) end
+    return r
+  end
 end
 
 -- The mouse is the touchscreen: one finger is the left button, two fingers the right one (Da Rules: edit
@@ -1134,21 +1205,22 @@ end
 function Isaac.ScreenToWorld(p) return screen_to_world(p) end
 
 ---------------------------------------------------------------- Options, sound, misc
--- OptionsConfig (Manager+0x364d0), offsets from OptionsConfig::Save: {offset, type, default}
+-- OptionsConfig (Manager+0x364d0), offsets from OptionsConfig::Save: {offset, type, default}; DisplayPopups and
+-- ExtraHUDStyle are PopUps and ShowRecentItems in the file
 local OPTIONS = {MusicVolume = {0x18, "f32", 1}, SFXVolume = {0x1c, "f32", 1}, MapOpacity = {0x20, "f32", 1},
   Fullscreen = {0x24, "b", true}, Filter = {0x25, "b", false}, Gamma = {0x28, "f32", 1},
-  Exposure = {0x2c, "f32", 1}, ControllerHotplug = {0x38, "b", true}, PopUps = {0x39, "b", true},
-  FoundHUD = {0x3a, "b", true}, CameraStyle = {0x3c, "i32", 1}, ShowRecentItems = {0x40, "i32", 1},
+  Exposure = {0x2c, "f32", 1}, ControllerHotplug = {0x38, "b", true}, DisplayPopups = {0x39, "b", true},
+  FoundHUD = {0x3a, "b", true}, CameraStyle = {0x3c, "i32", 1}, ExtraHUDStyle = {0x40, "i32", 1},
   HUDOffset = {0x44, "f32", 1}, TryImportSave = {0x48, "b", false}, EnableMods = {0x49, "b", true},
   RumbleEnabled = {0x4a, "b", true}, ChargeBars = {0x4b, "b", true}, BulletVisibility = {0x4c, "b", false},
   AimLock = {0x4d, "b", false}, TouchMode = {0x50, "i32", 0}}
 -- options the Switch build has no field for: kept here, so mods can read back what they set
-local OPTIONS_LUA = {AnnouncerVoiceMode = 0, ConsoleFont = 0, FadedConsoleDisplay = false, SaveCommandHistory = false,
+local OPTIONS_LUA = {AnnouncerVoiceMode = 0, ConsoleFont = 1, FadedConsoleDisplay = false, SaveCommandHistory = true,
   MouseControl = false, PauseOnFocusLost = true, VSync = true, UseBorderlessFullscreen = false, WindowWidth = 1280,
-  WindowHeight = 720, MaxScale = 99, MaxRenderScale = 99, ExtraHUDStyle = 0, JacobEsauControls = 0,
+  WindowHeight = 720, MaxScale = 99, MaxRenderScale = 99, JacobEsauControls = 0,
   BossHpOnBottom = false, StreamerMode = false, EnableColorCorrection = true, EnableLighting = true,
   EnableShockwave = true, EnableCausticEffects = true, EnableWaterSurfaceRendering = true, EnableFilter = false,
-  EnableInterpolation = true, FullScreen = true, DebugConsoleEnabled = true, DisplayPopups = true}
+  EnableInterpolation = true, FullScreen = true, DebugConsoleEnabled = true}
 Options = setmetatable({}, {__index = function(_, k)
   if k == "Language" then return C.language() end
   if OPTIONS_LUA[k] ~= nil then return OPTIONS_LUA[k] end
@@ -1163,6 +1235,8 @@ end, __newindex = function(t, k, v)  -- PC lets mods change options (MCM sets HU
   local f = OPTIONS[k]
   if f then
     local cast = f[2] == "i32" and math.tointeger(v) or v
+    if k == "ExtraHUDStyle" then cast = math.max(0, math.min(2, cast or 0))  -- limits of PC's setters (0x832e10, 0x832c90)
+    elseif k == "CameraStyle" then cast = math.max(1, math.min(2, cast or 1)) end
     if cast ~= nil then poke(C.managerptr(), O.Manager_Options + f[1], f[2], cast) end
   elseif OPTIONS_LUA[k] ~= nil then
     OPTIONS_LUA[k] = v
@@ -1221,6 +1295,11 @@ do
   local slide = native(MU .. "11VolumeSlideEff", "_pff", "MusicManager.VolumeSlide")
   local update_vol = native(MU .. "12UpdateVolumeEv", "_p", "MusicManager.UpdateVolume")
   local current = native(NSK .. "5Music17GetCurrentMusicIDEv", "ip", "MusicManager.GetCurrentMusicID", 0)
+  local mfadein = native(MU .. "6FadeinENS_6eMusicEff", "_piff", "MusicManager.Fadein")
+  local queued = native(NSK .. "5Music16GetQueuedMusicIDEv", "ip", "MusicManager.GetQueuedMusicID", 0)
+  local layer_on = native(NSK .. "5Music14IsLayerEnabledEi", "bpi", "MusicManager.IsLayerEnabled", false)
+  local pitch_slide = native(MU .. "10PitchSlideEf", "_pf", "MusicManager.PitchSlide")
+  local reset_pitch = native(MU .. "10ResetPitchEv", "_p", "MusicManager.ResetPitch")
   local mm = getmetatable(music)
   local mmethods = {
     Play = function(_, id, vol)
@@ -1228,6 +1307,7 @@ do
       if vol then mplay_vol(musicp(), id, vol) else mplay(musicp(), id) end
     end,
     Crossfade = function(_, id, rate) if id and id >= 0 then crossfade(musicp(), id, rate or 0.08) end end,
+    Fadein = function(_, id, vol, rate) if id and id >= 0 then mfadein(musicp(), id, vol or 1, rate or 0.08) end end,
     Fadeout = function(_, rate) fadeout(musicp(), rate or 0.08) end,
     Pause = function() pause(musicp()) end,
     Resume = function() resume(musicp()) end,
@@ -1237,6 +1317,14 @@ do
     VolumeSlide = function(_, v, rate) slide(musicp(), v, rate or 0.08) end,
     UpdateVolume = function() update_vol(musicp()) end,
     GetCurrentMusicID = function() return current(musicp()) end,
+    GetQueuedMusicID = function() return queued(musicp()) end,
+    IsLayerEnabled = function(_, id) return layer_on(musicp(), id or 0) end,
+    PitchSlide = function(_, pitch) pitch_slide(musicp(), pitch or 1) end,
+    ResetPitch = function() reset_pitch(musicp()) end,
+    -- the manager's enabled byte (PC +0x328, after the vector of tracks; Switch +0x3f0: Music::Update skips when 0)
+    Enable = function() poke(musicp(), 0x3f0, "u8", 1) end,
+    Disable = function() poke(musicp(), 0x3f0, "u8", 0) end,
+    IsEnabled = function() return peek(musicp(), 0x3f0, "u8") ~= 0 end,
   }
   local mfallback = mm.__index
   mm.__index = function(t, k) return mmethods[k] or mfallback(t, k) end
@@ -1325,6 +1413,7 @@ function RNG_mt:Next()
 end
 function RNG_mt:RandomInt(max) return max > 0 and self:Next() % max or 0 end
 function RNG_mt:RandomFloat() return self:Next() * 2.3283061589829401E-10 end
+RNG_mt.Next, RNG_mt.RandomInt, RNG_mt.RandomFloat = C.rng(RNG_SHIFTS, RNG_mt.Next, RNG_mt.RandomInt, RNG_mt.RandomFloat)
 
 -- os.date over os.time (UTC): "*t", "!*t" and the common strftime fields
 function os.date(fmt, t)
@@ -1458,6 +1547,7 @@ package.preload.json = function()
     end
   end
   function json.decode(s) return (dec(s, 1)) end
+  if core.json_open then json.encode, json.decode = core.json_open(json.encode, json.decode) end  -- json.c: the same in C
   return json
 end
 
@@ -1471,6 +1561,8 @@ local function field(name, off, ty, kind)  -- kind: nil = any entity, 5 = pickup
     if kind and e.Type ~= kind then return end
     poke(ptr(e), off, ty, v)
   end
+  -- done in C (api.c ent_field) while EG/ES[name] are still these two (later code may wrap them)
+  C.ent_field(name, off, ty, kind, EG[name], ES[name])
 end
 field("Velocity", O.Ent_Velocity, "vec")
 field("PositionOffset", O.Ent_PositionOffset, "vec")
@@ -1495,7 +1587,7 @@ end
 -- EntityFlag bits: u64 at Entity+0x1b8 (Entity::IsVulnerableEnemy tests FLAG_NO_TARGET and FLAG_FRIENDLY there)
 local ENT_FLAGS = 0x1b8
 function EM.GetEntityFlags(e) return peek(ptr(e), ENT_FLAGS, "i64") or 0 end
-function EM.HasEntityFlags(e, f) return (EM.GetEntityFlags(e) & f) == f end
+EM.HasEntityFlags = C.has_flags(ENT_FLAGS, function(e, f) return EM.GetEntityFlags(e) & f ~= 0 end)  -- any of them, as PC 0x4122f0
 function EM.AddEntityFlags(e, f) poke(ptr(e), ENT_FLAGS, "i64", EM.GetEntityFlags(e) | f) end
 function EM.ClearEntityFlags(e, f) poke(ptr(e), ENT_FLAGS, "i64", EM.GetEntityFlags(e) & ~f) end
 -- Parent / Child / SpawnerEntity: Entity* at +0x390 / +0x398 / +0x3a8 (Entity::GetLastParent / GetLastChild)
@@ -1513,6 +1605,7 @@ ES.OptionsPickupIndex = function(e, v) if e.Type == 5 then poke(ptr(e), O.Pickup
 local function npc_field(name, off, ty)
   EG[name] = function(e) if npc_type(e.Type) then return peek(ptr(e), off, ty) end end
   ES[name] = function(e, v) if npc_type(e.Type) then poke(ptr(e), off, ty, v) end end
+  C.ent_field(name, off, ty, "npc", EG[name], ES[name])
 end
 npc_field("State", 0xb70, "i32")
 npc_field("I1", 0xbf0, "i32")
@@ -1524,28 +1617,26 @@ function EM.GetBossColorIdx(e)
   return peek(ptr(e), 0xd24, "i32") or -1
 end
 local is_enemy = native(NSK .. "6Entity7IsEnemyEv", "bp", "Entity.IsEnemy", false)
-function EM.IsEnemy(e) return is_enemy(ptr(e)) end
-local is_vulnerable = native_or(NSK .. "6Entity17IsVulnerableEnemyEPS0_", "bpp", function(p)
+EM.IsEnemy = is_enemy  -- (takes the entity itself, C.native)
+EM.IsVulnerableEnemy = native_or(NSK .. "6Entity17IsVulnerableEnemyEPS0_", "bpp", function(p)
   local e = C.entity(p)
   return e ~= nil and npc_type(e.Type) and not e:HasEntityFlags(EntityFlag.FLAG_FRIENDLY)
-end)
-function EM.IsVulnerableEnemy(e) return is_vulnerable(ptr(e), nil) end
-local is_active = native_or(NSK .. "6Entity13IsActiveEnemyEb", "bpb", function(p, dead)
+end, 1)
+EM.IsActiveEnemy = native_or(NSK .. "6Entity13IsActiveEnemyEb", "bpb", function(p, dead)
   local e = C.entity(p)
   return e ~= nil and npc_type(e.Type) and (dead or not e:IsDead())
-end)
-function EM.IsActiveEnemy(e, includeDead) return is_active(ptr(e), includeDead == true) end
--- PC: IsInvincible = the entity takes no damage (EntityFlag.FLAG_NO_TARGET marks such NPCs too)
-function EM.IsInvincible(e) return e:HasEntityFlags(EntityFlag.FLAG_NO_TARGET) end
+end, 2)
+-- PC 0x59fd50: the entity's own flag, PC +0x308 -> +0x384 (Entity::IsVulnerableEnemy and TakeDamage read it)
+function EM.IsInvincible(e) return peek(ptr(e), 0x384, "u8") ~= 0 end
 -- Entity colour: the sprite's ColorMod (Entity+0x50+0xe8): tint RGBA, colorize RGBA, offset RGB
-function EM.GetColor(e)
-  local p = offset(ptr(e), 0x138)
+function EM.GetColor(e, at)
+  local p = offset(ptr(e), at == 0x164 and at or 0x138)
   local c = Color(peek(p, 0, "f32"), peek(p, 4, "f32"), peek(p, 8, "f32"), peek(p, 12, "f32"),
     peek(p, 32, "f32"), peek(p, 36, "f32"), peek(p, 40, "f32"))
   if c.SetColorize then c:SetColorize(peek(p, 16, "f32"), peek(p, 20, "f32"), peek(p, 24, "f32"), peek(p, 28, "f32")) end
   return c
 end
-function EM.IsVisible(e) return e.Visible and e:Exists() end
+function EM.IsVisible(e) return e.Visible end  -- PC 0x412360: the Visible byte alone
 -- coverage batch 1 (api_coverage.md): Entity fields and virtual methods
 do
   local X = {}
@@ -1567,6 +1658,13 @@ do
   ES.Color = function(e, c)  -- the sprite's ColorMod itself (Entity+0x138), as PC's Entity.Color = x
     if type(c) ~= "table" then return end
     local b, p = X.colormod(c), offset(ptr(e), 0x138)
+    for i = 0, 40, 4 do poke(p, i, "f32", peek(b, i, "f32")) end
+  end
+  -- SplatColor: the ColorMod after it, +0x164 (PC +0x1dc after Color +0x1b0; Entity_NPC::MakeChampion copies it)
+  EG.SplatColor = function(e) return EM.GetColor(e, 0x164) end
+  ES.SplatColor = function(e, c)
+    if type(c) ~= "table" then return end
+    local b, p = X.colormod(c), offset(ptr(e), 0x164)
     for i = 0, 40, 4 do poke(p, i, "f32", peek(b, i, "f32")) end
   end
   -- Entity::SetCollisionDamage writes +0x35c; Entity::GetRenderZ reads RenderZOffset +0x328, SortingLayer +0x330
@@ -1644,12 +1742,15 @@ pfield("GetBabySkin", O.Player_BabySkin)
 pfield("GetPoopMana", O.Player_PoopMana)
 function EM.HasGoldenKey(e) return (peek(ptr(e), O.Player_GoldenKey, "u8") or 0) ~= 0 end
 function EM.HasGoldenBomb(e) return (peek(ptr(e), O.Player_GoldenBomb, "u8") or 0) ~= 0 end
-function EM.GetPoopSpell(e, i) return peek(ptr(e), O.Player_PoopSpells + (i or 0), "u8") or 0 end
+function EM.GetPoopSpell(e, i)  -- PC 0x7faab0: six slots, 0 past them
+  i = i or 0
+  return i >= 0 and i < 6 and peek(ptr(e), O.Player_PoopSpells + i, "u8") or 0
+end
 EM.GetEffectiveSoulCharge = pnative(EPK .. "22GetEffectiveSoulChargeEv", "ip", "GetEffectiveSoulCharge", 0)
 EM.GetEffectiveBloodCharge = pnative(EPK .. "23GetEffectiveBloodChargeEv", "ip", "GetEffectiveBloodCharge", 0)
 EM.GetEffectiveMaxHearts = pnative(EPK .. "21GetEffectiveMaxHeartsEv", "ip", "GetEffectiveMaxHearts", 0)
 local heart_limit = pnative(EPK .. "13GetHeartLimitEb", "ipb", "GetHeartLimit", 24)
-function EM.GetHeartLimit(e) return heart_limit(e, false) end
+function EM.GetHeartLimit(e, no_keeper_coins) return heart_limit(e, no_keeper_coins == true) end
 EM.GetMaxTrinkets = pnative(EPK .. "14GetMaxTrinketsEv", "ip", "GetMaxTrinkets", 1)
 EM.GetTrinketMultiplier = pnative(EPK .. "20GetTrinketMultiplierENS_12eTrinketTypeE", "ipi", "GetTrinketMultiplier", 0)
 EM.GetZodiacEffect = pnative(EPK .. "15GetZodiacEffectEv", "ip", "GetZodiacEffect", 0)
@@ -1708,7 +1809,12 @@ do
   local EK = NS .. "12Entity_Knife"
   local knife_shoot = native(EK .. "5ShootEff", "_pff", "EntityKnife.Shoot")
   local knife_reset = native(EK .. "5ResetEv", "_p", "EntityKnife.Reset")
-  function EM.Shoot(e, charge, range) if e.Type == 8 then knife_shoot(ptr(e), charge, range) end end
+  -- EntityFamiliar:Shoot(): the shooting familiars' routine (cooldown, charge, tears of the player's direction)
+  local fam_shoot = native(NS .. "15Entity_Familiar5shootEv", "_p", "EntityFamiliar.Shoot")
+  function EM.Shoot(e, charge, range)
+    local t = e.Type
+    if t == 3 then fam_shoot(ptr(e)) elseif t == 8 then knife_shoot(ptr(e), charge, range) end
+  end
   function EM.Reset(e) if e.Type == 8 then knife_reset(ptr(e)) end end
   local revive = native(EP .. "16WillPlayerReviveEv", "bp", "EntityPlayer.WillPlayerRevive", false)
   function EM.WillPlayerRevive(e) return e.Type == 1 and revive(ptr(e)) or false end
@@ -1729,8 +1835,8 @@ end
 -- PartialCharge f32, VarData} (GetTotalActiveCharge adds +4 and +8)
 do
   local function slot(e, s)
-    s = s or 0
-    if e.Type == 1 and s >= 0 and s < 4 then return O.Player_Actives + 28 * s end
+    s = index(s, 4)
+    if s and e.Type == 1 then return O.Player_Actives + 28 * s end
   end
   function EM.GetActiveCharge(e, s) local o = slot(e, s); return o and peek(ptr(e), o + 4, "i32") or 0 end
   function EM.GetBatteryCharge(e, s) local o = slot(e, s); return o and peek(ptr(e), o + 8, "i32") or 0 end
@@ -1746,7 +1852,9 @@ do
   local lives = native(EPK .. "13GetExtraLivesEv", "ip", "EntityPlayer.GetExtraLives", 0)
   function EM.IsHoldingItem(e) return e.Type == 1 and holding(ptr(e)) end
   function EM.GetExtraLives(e) return e.Type == 1 and lives(ptr(e)) or 0 end
-  function EM.AreControlsEnabled(e) return e.ControlsEnabled end
+  function EM.AreControlsEnabled(e)  -- PC 0x4f3f70: and no controls cooldown running
+    return e.Type == 1 and peek(ptr(e), 0x400, "u8") ~= 0 and peek(ptr(e), 0x404, "i32") <= 0
+  end
   -- costumes of an ItemConfigItem (the proxy keeps the engine pointer in _p)
   local add_costume = native(EP .. "10AddCostumeEPKNS_10ItemConfig4ItemEb", "_ppb", "EntityPlayer.AddCostume")
   local rm_costume = native(EP .. "13RemoveCostumeEPKNS_10ItemConfig4ItemE", "_pp", "EntityPlayer.RemoveCostume")
@@ -1759,67 +1867,96 @@ do
   function EM.RemoveCostume(e, it) if e.Type == 1 and item_p(it) then rm_costume(ptr(e), item_p(it)) end end
   function EM.TryRemoveCollectibleCostume(e, id, keep) if e.Type == 1 then rm_coll(ptr(e), id, keep or false) end end
   function EM.TryRemoveTrinketCostume(e, id) if e.Type == 1 then rm_trinket(ptr(e), id) end end
-  -- movement and shooting input of the player's controller, as the game reads it (ButtonAction 0-7)
-  local function axis(e, neg, pos)
-    local c = e.ControllerIndex
-    return Input.GetActionValue(pos, c) - Input.GetActionValue(neg, c)
+  -- movement and shooting input of the player: the game's own functions (PC 0x741880 / 0x741b00; they know the mirrored
+  -- rooms, the held drop button of twin characters and the seeds that turn the controls); without them the bare axes
+  do
+    local function axis(p, neg, pos)
+      local c = peek(p, O.Player_ControllerIndex, "i32")
+      return Input.GetActionValue(pos, c) - Input.GetActionValue(neg, c)
+    end
+    local move = native_or(EP .. "18get_movement_inputEv", "vp", function(p) return Vector(axis(p, 0, 1), axis(p, 2, 3)) end)
+    local shoot = native_or(EP .. "18get_shooting_inputEv", "vp", function(p) return Vector(axis(p, 4, 5), axis(p, 6, 7)) end)
+    function EM.GetMovementInput(e) return e.Type == 1 and move(ptr(e)) or Vector(0, 0) end
+    function EM.GetShootingInput(e) return e.Type == 1 and shoot(ptr(e)) or Vector(0, 0) end
+    -- PC returns the fields below, which Entity_Player::control_movement / control_shooting fill once an update (PC
+    -- +0x1558..+0x1594, Switch +0x4a0 further, the same stores in the same order), not the input of the moment
+    for name, f in pairs({GetMovementDirection = {0x19f8, "i32", -1}, GetFireDirection = {0x1a00, "i32", -1},
+        AreOpposingShootDirectionsPressed = {0x1a0c, "b", false}, GetLastDirection = {0x1a10, "vec"},
+        GetMovementVector = {0x1a18, "vec"}, GetRecentMovementVector = {0x1a28, "vec"},
+        GetVelocityBeforeUpdate = {0x1a34, "vec"}, GetSmoothBodyRotation = {0x20e0, "f32", 0}}) do
+      local o, ty, d = f[1], f[2], f[3]
+      EM[name] = function(e)
+        if e.Type == 1 then return peek(ptr(e), o, ty) end
+        if d == nil then return Vector(0, 0) end
+        return d
+      end
+    end
   end
-  function EM.GetMovementInput(e) return Vector(axis(e, 0, 1), axis(e, 2, 3)) end
-  function EM.GetShootingInput(e) return Vector(axis(e, 4, 5), axis(e, 6, 7)) end
-  function EM.GetMovementVector(e) return EM.GetMovementInput(e) end
-  local function direction(v)  -- Direction: -1 none, 0 left, 1 up, 2 right, 3 down
-    if v.X == 0 and v.Y == 0 then return -1 end
-    if math.abs(v.X) >= math.abs(v.Y) then return v.X < 0 and 0 or 2 end
-    return v.Y < 0 and 1 or 3
-  end
-  function EM.GetFireDirection(e) return direction(EM.GetShootingInput(e)) end
-  function EM.GetMovementDirection(e) return direction(EM.GetMovementInput(e)) end
 end
 -- black hearts: bit n = soul heart pair n (Entity_Player::IsBlackHeart reads Player+0x16c8)
 function EM.GetBlackHearts(e) return e.Type == 1 and peek(ptr(e), 0x16c8, "u32") or 0 end
 function EM.IsCoopGhost(e) return e.Type == 1 and (peek(ptr(e), 0x284c, "u8") or 0) ~= 0 end  -- cleared by revive_coop_ghost
 -- the Switch players.xml names the vanilla characters by string key (#ISAAC_NAME); PC players.xml has the English
 -- name there, so a key goes through EntityConfig::Player::GetDisplayName(English) ("Isaac", "???", "The Lost")
+-- Mods ask for names every frame (Auri: GetName and five GetPlayerTypeByName a player update, each a native call or
+-- a scan of every character with display-name calls): the character list is read once and kept. It is checked
+-- again at most once a rendered frame, by one lookup past its end (players.xml is loaded once; the mods'
+-- characters come after the vanilla ones, so a longer list is the only change). At boot (frame 0) every call checks.
 do
+local player_names
 local player_display = native(NSK .. "12EntityConfig6Player14GetDisplayNameEN4KAGE9eLanguageE", "Spi", "EntityPlayer.GetName", "")
+local render_frame = Isaac.GetFrameCount
+local pc = {n = 0, frame = -1}
+-- pc[t] = {raw = players.xml name, shown = name as PC has it, tainted = bool}, pc.n = count, pc.found = answers
+function player_names()
+  local f = render_frame()
+  if f ~= 0 and f == pc.frame then return pc end
+  local ec = offset(C.managerptr(), O.Manager_EntityConfig)
+  if pc.n == 0 or entity_config_player(ec, pc.n) then
+    local n = 0
+    while n < 256 and entity_config_player(ec, n) do n = n + 1 end
+    pc = {n = n, found = {[true] = {}, [false] = {}}}
+    for t = 0, n - 1 do
+      local entry = entity_config_player(ec, t)
+      local raw = peek(entry, 0x8, "str") or ""
+      local shown = raw
+      if raw:sub(1, 1) == "#" then
+        local d = player_display(entry, 0)
+        if d and d ~= "" then shown = d end
+      end
+      pc[t] = {raw = raw, shown = shown, tainted = (t >= 21 and t < 41) or (peek(entry, 288, "str") or "") ~= ""}
+    end
+  end
+  pc.frame = f
+  return pc
+end
 function EM.GetName(e)
-  local entry = entity_config_player(offset(C.managerptr(), O.Manager_EntityConfig), e:GetPlayerType())
-  local name = entry and peek(entry, 0x8, "str") or ""
-  if name:sub(1, 1) == "#" then
-    local shown = player_display(entry, 0)
-    if shown and shown ~= "" then return shown end
+  local c = player_names()[e:GetPlayerType()]
+  return c and c.shown or ""
+end
+-- as PC's (isaac-ng.exe 0x80beb0): the last player of that name whose taintedness matches; tainted = the
+-- vanilla tainted range 21..40, or a bSkinParent in players.xml (std::string at +288, LoadPlayers)
+function Isaac.GetPlayerTypeByName(name, tainted)
+  local pc = player_names()
+  tainted = tainted == true
+  local found = pc.found[tainted]
+  local known = name ~= nil and found[name]
+  if known then return known end
+  local r = -1
+  for t = pc.n - 1, 0, -1 do  -- vanilla names are string keys on Switch (#ISAAC_NAME), PC has the English one
+    local c = pc[t]
+    if (c.raw == name or c.shown == name) and c.tainted == tainted then r = t; break end
   end
-  return name
+  if name ~= nil and pc.n > 0 then found[name] = r end
+  return r
 end
 end
--- PlayerConfig (EntityConfig::GetPlayer): id +0, name +8, skinColor +0xf4 (EntityConfig::LoadPlayers' stack
--- copy, inferred); head/body colour from items that change it is not followed
 do
-  local function skin(e)
-    local entry = e.Type == 1 and entity_config_player(offset(C.managerptr(), O.Manager_EntityConfig), e:GetPlayerType())
-    return entry and peek(entry, 0xf4, "i32") or -1
-  end
-  EM.GetHeadColor, EM.GetBodyColor = skin, skin
   -- Curse of the Mist effect: u8 Player+0x27e0 (Entity_Player::AddCurseMistEffect / RemoveCurseMistEffect)
   function EM.HasCurseMistEffect(e) return e.Type == 1 and (peek(ptr(e), 0x27e0, "u8") or 0) ~= 0 end
 end
 -- vanilla tainted characters are 21-40; characters from mods' players.xml (loaded by the game's own
 -- ModManager since 0.36) come after 40 and are matched by name only
--- as PC's (isaac-ng.exe 0x80beb0): the last player of that name whose taintedness matches; tainted = the
--- vanilla tainted range 21..40, or a bSkinParent in players.xml (std::string at +288, LoadPlayers)
-function Isaac.GetPlayerTypeByName(name, tainted)
-  local ec = offset(C.managerptr(), O.Manager_EntityConfig)
-  local n = 0
-  while n < 256 and entity_config_player(ec, n) do n = n + 1 end
-  for t = n - 1, 0, -1 do
-    local entry = entity_config_player(ec, t)
-    if peek(entry, 0x8, "str") == name then
-      local is_tainted = (t >= 21 and t < 41) or (peek(entry, 288, "str") or "") ~= ""
-      if is_tainted == (tainted == true) then return t end
-    end
-  end
-  return -1
-end
 
 -- TemporaryEffects (Entity_Player+0x18d8)
 local TE = NSK .. "16TemporaryEffects"
@@ -1833,17 +1970,27 @@ local te_num = {c = native(TE .. "12GetEffectNum" .. K_COLL, "ipi", "TemporaryEf
 local te_get = {c = native(TE .. "9GetEffect" .. K_COLL, "ppi", "TemporaryEffects.GetCollectibleEffect"),
   t = native(TE .. "9GetEffect" .. K_TRINKET, "ppi", "TemporaryEffects.GetTrinketEffect"),
   n = native(TE .. "9GetEffect" .. K_NULL, "ppi", "TemporaryEffects.GetNullEffect")}
-local function wrap_effect(p)  -- TemporaryEffect {Item*, Count +8, Cooldown +0xc}
+-- TemporaryEffect {Item*, Count +8, Cooldown +0xc}: Count and Cooldown are the engine's own, a mod can write them (PC)
+local te_effect_mt = {__type = "TemporaryEffect", at = {Count = 8, Cooldown = 0xc}}
+function te_effect_mt.__index(t, k)
+  local o = te_effect_mt.at[k]
+  if o then return peek(rawget(t, "_p"), o, "i32") end
+end
+function te_effect_mt.__newindex(t, k, v)
+  local o = te_effect_mt.at[k]
+  if o then poke(rawget(t, "_p"), o, "i32", math.tointeger(v) or 0) end
+end
+local function wrap_effect(p)
   if not p then return nil end
   local it = peek(p, 0, "p")
-  return {Item = it and wrap_item(it) or nil, Count = peek(p, 8, "i32"), Cooldown = peek(p, 0xc, "i32")}
+  return setmetatable({_p = p, Item = it and wrap_item(it) or nil}, te_effect_mt)
 end
 local te_mt = {__type = "TemporaryEffects"}
 -- a function, as LuaBridge's: CustomHealthAPI wraps getmetatable(TemporaryEffects).__class.__index (= te_mt)
-te_mt.__index = function(_, k) return rawget(te_mt, k) end
+te_mt.__index = C.class_index(te_mt)  -- (methods read by Lua code need no call at all: isaaclua_fast_index_obj)
 for k, n in pairs({c = "Collectible", t = "Trinket", n = "Null"}) do
-  te_mt["Has" .. n .. "Effect"] = function(self, id) return te_has[k](self._p, id) end
-  te_mt["Get" .. n .. "EffectNum"] = function(self, id) return te_num[k](self._p, id) end
+  te_mt["Has" .. n .. "Effect"] = C.native_method(te_has[k], function(self, id) return te_has[k](self._p, id) end)
+  te_mt["Get" .. n .. "EffectNum"] = C.native_method(te_num[k], function(self, id) return te_num[k](self._p, id) end)
   te_mt["Get" .. n .. "Effect"] = function(self, id) return wrap_effect(te_get[k](self._p, id)) end
 end
 function te_mt:GetEffectsList()
@@ -1875,6 +2022,7 @@ function EM.GetEffects(e)
   if not o then o = setmetatable({_p = offset(p, O.Player_Effects)}, te_mt); te_objs[p] = o end
   return o
 end
+EM.GetEffects = C.by_ptr(te_objs, EM.GetEffects)
 end
 
 -- the player's RNGs (copies: what mods read from them is the seed)
@@ -1946,19 +2094,20 @@ function EM.GetCollectibleRNG(e, id) return rng_vec(e, 0x0, id) end
 function EM.GetTrinketRNG(e, id) return rng_vec(e, 0x18, id & 0x7fff) end
 function EM.GetPillRNG(e, id) return rng_vec(e, 0x30, id) end
 function EM.GetCardRNG(e, id) return rng_vec(e, 0x48, id) end
-function EM.GetDropRNG(e) return rng_vec(nil, offset(ptr(e), O.Ent_DropRNG)) end
+function EM.GetDropRNG(e)
+  local r = rng_vec(nil, core.game.drop_rng(e))
+  rawset(r, "ent", e)  -- a removed entity's RNG lives in its handle
+  return r
+end
 -- GridEntity:GetRNG(): the grid's own RNG (PC _rng +0x2c; Switch GridEntity::GridEntity builds it at +0x30)
 function grid_mt:GetRNG() return rng_vec(nil, offset(rawget(self, "_p"), 0x30)) end
 
 ---------------------------------------------------------------- small API classes (userdata, as on PC)
 local function class(name, methods)
   local mt = {__type = name}
-  function mt.__index(u, k)
-    local m = methods[k]
-    if m ~= nil then return m end
-    return C.unbox(u)[k]
-  end
+  mt.__index = C.box_index(methods)
   function mt.__newindex(u, k, v) C.unbox(u)[k] = v end
+  mt.__len = methods.__len  -- Lua looks for it in the metatable only (#laser:GetSamples())
   return mt, function(fields) return C.box(mt, fields) end
 end
 
@@ -2018,6 +2167,9 @@ EG.TearFlags = function(e)
   if not off then return nil end
   return bs(peek(ptr(e), off, "i64"), peek(ptr(e), off + 8, "i64"))
 end
+C.ent_last(bs)  -- and of an entity that is gone (api.c, last_field)
+for t, off in pairs(TEARFLAGS_AT) do C.ent_last("TearFlags", t, off, "bits") end
+C.ent_last("Flags", 4, TEARFLAGS_AT[4], "bits")
 ES.TearFlags = function(e, v)
   local off = TEARFLAGS_AT[e.Type]
   if not off then return end
@@ -2030,6 +2182,7 @@ do
   local function typed(name, ty, at)
     EG[name] = function(e) local o = at[e.Type]; if o then return peek(ptr(e), o, ty) end end
     ES[name] = function(e, v) local o = at[e.Type]; if o then poke(ptr(e), o, ty, v) end end
+    for t, o in pairs(at) do C.ent_last(name, t, o, ty) end
   end
   -- Entity_Tear::SetFallingSpeed +0x404, SetFallingAcceleration +0x408, SetHomingFriction +0x40c;
   -- Height +0x400 (just before them, as on PC; inferred)
@@ -2056,6 +2209,8 @@ do
     local function off(e) local t = e.Type; if npc and npc_type(t) then return npc end return at[t] end
     EG[name] = function(e) local o = off(e); if o then return peek(ptr(e), o, ty) end end
     ES[name] = function(e, v) local o = off(e); if o then poke(ptr(e), o, ty, v) end end
+    for t, o in pairs(at) do C.ent_last(name, t, o, ty) end
+    if npc then C.ent_last(name, "npc", npc, ty) end
   end
   -- State: NPC +0xb70, familiar +0xd98 (its ai_* state machines), effect +0x448 (Entity_Effect::Init)
   X.multi("State", "i32", {[3] = 0xd98, [1000] = 0x448}, 0xb70)
@@ -2083,9 +2238,9 @@ do
   X.multi("Height", "f32", {[2] = 0x400, [9] = 0x400})
   X.multi("FallingSpeed", "f32", {[2] = 0x404, [9] = 0x404})
   X.multi("FallingAccel", "f32", {[9] = 0x408})
-  function EM.AddProjectileFlags(e, f) if e.Type == 9 then ES.ProjectileFlags(e, EG.ProjectileFlags(e) | f) end end
-  function EM.ClearProjectileFlags(e, f) if e.Type == 9 then ES.ProjectileFlags(e, EG.ProjectileFlags(e) & ~f) end end
-  function EM.HasProjectileFlags(e, f) return e.Type == 9 and (EG.ProjectileFlags(e) & f) == f end
+  function EM.AddProjectileFlags(e, f) if e.Type == 9 then ES.ProjectileFlags(e, (EG.ProjectileFlags(e) or 0) | f) end end
+  function EM.ClearProjectileFlags(e, f) if e.Type == 9 then ES.ProjectileFlags(e, (EG.ProjectileFlags(e) or 0) & ~f) end end
+  function EM.HasProjectileFlags(e, f) return e.Type == 9 and (EG.ProjectileFlags(e) or 0) & f ~= 0 end  -- any, as PC; 0 on a removed one
   -- Entity_NPC (PC order, fields as the Switch code uses them): StateFrame +0x400, ProjectileCooldown +0xbd0,
   -- ProjectileDelay +0xbd4, V1 +0xbe0, V2 +0xbe8 (just before I1 +0xbf0)
   X.multi("StateFrame", "i32", {}, 0x400)
@@ -2121,6 +2276,8 @@ do
     local function off(e) local t = e.Type; if npc and npc_type(t) then return npc end return at[t] end
     EG[name] = function(e) local o = off(e); if o then return peek(ptr(e), o, ty) end end
     ES[name] = function(e, v) local o = off(e); if o then poke(ptr(e), o, ty, v) end end
+    for t, o in pairs(at) do C.ent_last(name, t, o, ty) end
+    if npc then C.ent_last(name, "npc", npc, ty) end
   end
   -- Entity_Projectile, as Entity_NPC::fire_projectiles copies ProjectileParams into it: HomingStrength +0x414,
   -- CurvingStrength +0x418, Acceleration +0x41c, WiggleFrameOffset +0x434, ChangeFlags u64 +0x438,
@@ -2165,16 +2322,22 @@ do
     UpdateGridIndex = function(s) pf.update(s._p) end,
     GetGridIndex = function(s) return pf.grid(s._p) end,
     HasPathToPos = function(s, pos, ign) return pf.path(s._p, pos, ign == true) end,
-    HasDirectPath = function(s) return pf.path(s._p, s._e.TargetPosition or s._e.Position, false) end,
-    GetEvadeMovementCountdown = function() return 0 end,
-    SetCanCrushRocks = function() end,
+    -- fields of the pathfinder (NPCAI_Pathfinder::Reset): FindGridPath's direct-path flag PC +0x72c -> +0x730,
+    -- CanCrushRocks +0x738 -> +0x73c, the EvadeTarget countdown +0x73c -> +0x740
+    HasDirectPath = function(s) return peek(s._p, 0x730, "u8") ~= 0 end,
+    GetEvadeMovementCountdown = function(s) return peek(s._p, 0x740, "i32") end,
+    SetCanCrushRocks = function(s, v) poke(s._p, 0x73c, "u8", v and 1 or 0) end,
   }
   EG.Pathfinder = function(e)
     local t = e.Type
     local o = npc_type(t) and 0x408 or (t == 3 and 0x5f8) or nil
     if o then return setmetatable({_p = offset(ptr(e), o), _e = e}, pf_mt) end
   end
-  EG.EntityRef = function(e) if npc_type(e.Type) then return EntityRef(e) end end
+  -- EntityNPC.EntityRef: an Entity* the AI keeps (PC +0xb3c, Switch +0xc20: Entity_NPC::Init clears it, ai_chub
+  -- pulls the swallowed bomb by it), set through the engine so that it is cleared when that entity goes
+  local set_ref = native(NS .. "6Entity14set_entity_refEPPS0_S1_", "_pp", "EntityNPC.EntityRef (write)")
+  EG.EntityRef = function(e) if npc_type(e.Type) then return C.entity(peek(ptr(e), 0xc20, "p")) end end
+  ES.EntityRef = function(e, v) if npc_type(e.Type) then set_ref(offset(ptr(e), 0xc20), v and ptr(v) or nil) end end
 
   -- the fields still not found: kept per entity, so a mod reads back what it wrote
   X.store = {}
@@ -2239,6 +2402,7 @@ do
     {"ControlsCooldown", "i32", 1, 0x404}, {"IBSCharge", "f32", 1, 0x2844}, {"ItemHoldCooldown", "i32", 1, 0x1cfc},
   }) do
     local name, ty, t, o = f[1], f[2], f[3], f[4]
+    C.ent_last(name, t, o, ty)
     local g, st = EG[name], ES[name]  -- the same name on other classes keeps what it had
     EG[name] = function(e) if e.Type == t then return peek(ptr(e), o, ty) end if g then return g(e) end end
     ES[name] = function(e, v) if e.Type == t then return poke(ptr(e), o, ty, v) end if st then return st(e, v) end end
@@ -2246,14 +2410,12 @@ do
   local V0 = function() return Vector(0, 0) end
   for _, f in ipairs({
     {"Entity", "Friction", "any", 1}, {"Entity", "Mass", "any", 10}, {"Entity", "SpawnGridIndex", "any", -1},
-    {"Entity", "SplatColor", "any", function() return Color(1, 1, 1, 1) end},
     {"EntityKnife", "PathFollowSpeed", 8, 0}, {"EntityKnife", "PathOffset", 8, 0},
     {"EntityLaser", "HomingLaser", 7, nil},
     {"EntityPlayer", "SamsonBerserkCharge", 1, 0},
     {"EntityPlayer", "SecondaryActiveItem", 1, nil}, {"EntityPlayer", "TearsOffset", 1, V0},
-    {"EntityPlayer", "FriendBallEnemy", 1, function() return {Type = 0, Variant = 0, SubType = 0} end},
-    {"EntityTear", "Bounced", 2, false}, {"EntityTear", "CanTriggerStreakEnd", 2, true},
-    {"EntityTear", "PosDisplacement", 2, V0},
+    {"EntityTear", "Bounced", 2, false},
+    {"EntityProjectile", "Damage", 9, 0},  -- PC +0x36c: cleared by Init, nothing in the game reads it
   }) do X.stub(f[1], f[2], f[3], f[4]) end
   -- fields that were stored only until 0.86, offsets matched against the PC exe's data members:
   -- laser BlackHpDropChance f32 +0x524 / OneHit u8 +0x561 / GridHit u8 +0x562 (PC +0x444/+0x465/+0x466:
@@ -2297,7 +2459,6 @@ do
   local rm_blocking = native(SD .. "25RemoveBlockingSeedEffectsENS_11eSeedEffectE", "_pi", "Seeds.RemoveBlockingSeedEffects")
   local set_start_s = native(SD .. "12SetStartSeedENSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE", "_pp",
     "Seeds.SetStartSeed")
-  local set_start_u = native(SD .. "12SetStartSeedEj", "_pu", "Seeds.ClearStartSeed")
   local restart = native(SD .. "7RestartENS_10eChallengeE", "_pi", "Seeds.Restart")
   local init_info = native(SD .. "12InitSeedInfoEv", "_", "Seeds.InitSeedInfo")
   local function sp() return offset(gp(), O.Game_Seeds) end
@@ -2309,13 +2470,30 @@ do
   function seeds:CanAddSeedEffect(e) return can_add(sp(), e) end
   function seeds:RemoveBlockingSeedEffects(e) rm_blocking(sp(), e) end
   function seeds:SetStartSeed(s) local b, c = X.str(s); set_start_s(sp(), b); X.keep = c end
-  function seeds:ClearStartSeed() set_start_u(sp(), 0) end
+  function seeds:ClearStartSeed() poke(sp(), 4, "u32", 0) end  -- PC 0x7fa8a0: the seed alone, IsInitialized answers false after it
   function seeds:Restart(challenge) restart(sp(), challenge or 0) end
   function seeds:InitSeedInfo() init_info() end
   function seeds:IsInitialized() return seeds:GetStartSeed() ~= 0 end
-  function seeds:GetNextSeed() return Random() end
-  function seeds:GetPlayerInitSeed() return seeds:GetStartSeed() end
-  function seeds:IsSeedComboBanned() return false end
+  -- the run's own RNG at Seeds+8 (PC 0x6c4560; the same run seed gives the same numbers) and the last seed SetStartSeed
+  -- draws from it, +0x50 (PC 0x6c45c0); the layout is the PC's
+  function seeds:GetNextSeed() return gp() and rng_vec(nil, offset(sp(), 8)):Next() or 0 end
+  function seeds:GetPlayerInitSeed() return peek(gp(), O.Game_Seeds + 0x50, "u32") or 0 end
+  -- banned pairs: an array of std::set<eSeedEffect> by effect; its address from the GOT entry that
+  -- Seeds::RemoveBlockingSeedEffects (0x4a0c84) loads, 0xaad2a0
+  local bans = C.sym(SD .. "25RemoveBlockingSeedEffectsENS_11eSeedEffectE")
+  function seeds:IsSeedComboBanned(a, b)
+    a = index(a, 80)
+    if not bans or not a then return false end
+    local sets = peek(peek(offset(bans, 0xaad2a0 - 0x4a0c84), 0, "p"), 0, "p")
+    local n = sets and peek(sets, a * 24 + 8, "p")
+    for _ = 1, 64 do
+      if not n then return false end
+      local v = peek(n, 0x1c, "i32")
+      if v == b then return true end
+      n = peek(n, b < v and 0 or 8, "p")
+    end
+    return false
+  end
   Seeds.String2Seed = function(s) return seeds:String2Seed(s) end
   Seeds.IsStringValidSeed = function(s) return seeds:IsStringValidSeed(s) end
   Seeds.GetSeedEffect = function(s) return seeds:GetSeedEffect(s) end
@@ -2409,7 +2587,14 @@ do
   function EM.GetBossID(e) local c = at(e, 0x300, "p"); return c and peek(c, 52, "i32") or 0 end
   -- Entity::CollideWithGrid clears u8 +0x1ec at the start of the frame's grid collision
   function EM.CollidesWithGrid(e) return at(e, 0x1ec, "u8") ~= 0 end
-  function EM.AddVelocity(e, v) e.Velocity = e.Velocity + v end
+  -- AddVelocity(v, ignoreTimeScale), PC 0x422b60: v times the entity's time scale (PC +0x2f4 -> +0x370, slowed and
+  -- hastened entities) over its Friction; nothing while Friction is 0
+  function EM.AddVelocity(e, v, ignore_time_scale)
+    local fr = e.Friction
+    if fr == 0 then return end
+    local k = (ignore_time_scale and 1 or peek(ptr(e), 0x370, "f32")) / fr
+    e.Velocity = k == 1 and e.Velocity + v or e.Velocity + v * k
+  end
   function EM.MultiplyFriction(e, f) e.Friction = e.Friction * f end
   -- Entity::Die is not exported on Switch: the entity is killed (no separate death animation step)
   -- Die: PC only sets the entity's dead flag (isaac-ng.exe 0x436b60: Entity+0x16b = 1); Switch dead flag +0x1c3
@@ -2423,8 +2608,13 @@ do
   end
 
   ---------------------------------------------------------------- EntityBomb
-  -- Entity_Bomb::Init: fuse i32 +0x400 (45 frames)
-  function EM.SetExplosionCountdown(e, n) if e.Type == 4 then put(e, 0x400, "i32", int(n, 0)) end end
+  -- Entity_Bomb::Init: fuse i32 +0x400 (45 frames), the full fuse +0x404; PC 0x444c50 sets both
+  function EM.SetExplosionCountdown(e, n)
+    if e.Type ~= 4 then return end
+    n = int(n, 0)
+    put(e, 0x400, "i32", n)
+    put(e, 0x404, "i32", n)
+  end
 
   ---------------------------------------------------------------- EntityEffect
   X.creep = native(NS .. "13Entity_Effect13IsPlayerCreepEi", "bi", "EntityEffect.IsPlayerCreep", false)
@@ -2433,7 +2623,11 @@ do
     return X.creep(int(variant, e.Variant))
   end
   if EntityEffect then rawset(EntityEffect, "IsPlayerCreep", function(v) return X.creep(int(v, 0)) end) end
-  function EM.SetTimeout(e, t) e.Timeout = int(t, 0) end
+  function EM.SetTimeout(e, t)  -- an effect's LifeSpan (its fading) goes with it, PC 0x4274f0
+    t = int(t, 0)
+    e.Timeout = t
+    if e.Type == 1000 then e.LifeSpan = t end
+  end
   function EM.SetDamageSource(e, t) e.DamageSource = t end
   function EM.SetRadii(e, mn, mx) e.MinRadius = mn; e.MaxRadius = mx end
 
@@ -2447,8 +2641,8 @@ do
     return X.orbit_dist(int(layer, 0))
   end
   if EntityFamiliar then rawset(EntityFamiliar, "GetOrbitDistance", EM.GetOrbitDistance) end
-  X.orbit_recalc = native(NS .. "15Entity_Familiar26recalc_orbit_layer_offsetsEib", "_pib", "EntityFamiliar.RecalculateOrbitOffset")
-  function EM.RecalculateOrbitOffset(e, layer, add) if e.Type == 3 then X.orbit_recalc(ptr(e), int(layer, 0), add == true) end; return 0 end
+  X.orbit_recalc = native(NS .. "15Entity_Familiar26recalc_orbit_layer_offsetsEib", "ipib", "EntityFamiliar.RecalculateOrbitOffset", 0)
+  function EM.RecalculateOrbitOffset(e, layer, add) return e.Type == 3 and X.orbit_recalc(ptr(e), int(layer, 0), add == true) or 0 end
 
   ---------------------------------------------------------------- EntityKnife
   -- Entity_Knife::Shoot(charge, range): distance +0x434 (reset to 0), velocity +0x438;
@@ -2467,20 +2661,22 @@ do
 
   ---------------------------------------------------------------- EntityLaser
   -- Laser: TearFlags +0x418, Timeout +0x448, SampleLaser u8 +0x44d, MaxDistance +0x4f8, HomingType +0x4fc;
-  -- after the HomingLaser the Switch layout is the PC one +0x28: MultidimensionalTouched u8 +0x528, OneHit u8 +0x53d (inferred)
+  -- MultidimensionalTouched u8 +0x538 and OneHit u8 +0x561 (PC +0x450 / +0x465: CopyProperties copies them in PC's
+  -- order). Until 1.0.41 the first went to +0x528, which is a pointer (an entity the laser keeps)
   local function laser(e) return e.Type == 7 end
   function EM.SetMaxDistance(e, d) if laser(e) then put(e, 0x4f8, "f32", d) end end
   function EM.SetHomingType(e, t) if laser(e) then put(e, 0x4fc, "u32", int(t, 0)) end end
   EG.HomingType = function(e) if laser(e) then return at(e, 0x4fc, "u32") end end
   ES.HomingType = function(e, v) if laser(e) then put(e, 0x4fc, "u32", int(v, 0)) end end
   function EM.IsSampleLaser(e) return laser(e) and at(e, 0x44d, "u8") ~= 0 end
-  function EM.SetOneHit(e, v) if laser(e) then put(e, 0x53d, "u8", v and 1 or 0) end end
-  EG.OneHit = function(e) if laser(e) then return at(e, 0x53d, "u8") ~= 0 end end
-  ES.OneHit = function(e, v) if laser(e) then put(e, 0x53d, "u8", v and 1 or 0) end end
-  function EM.SetMultidimensionalTouched(e, v) if laser(e) then put(e, 0x528, "u8", v and 1 or 0) end end
+  function EM.SetOneHit(e, v) if laser(e) then put(e, 0x561, "u8", v and 1 or 0) end end
+  function EM.SetMultidimensionalTouched(e, v) if laser(e) then put(e, 0x538, "u8", v and 1 or 0) end end
   function EM.SetBlackHpDropChance(e, v) e.BlackHpDropChance = v end
-  -- circle lasers (Tech X, Brimstone rings) have a radius
-  function EM.IsCircleLaser(e) return laser(e) and (e.Radius or 0) > 0 end
+  function EM.IsCircleLaser(e)  -- PC 0x4275d0: the ring subtypes 1..3
+    if not laser(e) then return false end
+    local st = e.SubType
+    return st >= 1 and st <= 3
+  end
   -- Entity_Laser::GetSamples: the std::vector<Vector2> at +0x478; GetNonOptimizedSamples returns its own
   local _, new_vl = class("VectorList", {
     Get = function(l, i) return C.unbox(l)[int(i, 0) + 1] end,
@@ -2508,20 +2704,15 @@ do
     return at(e, 0x500, "vec") or e.Position
   end
   EG.EndPoint = function(e) if laser(e) then return EM.GetEndPoint(e) end end
-  function EM.CalculateEndPoint(e, start, dir, off, parent, margin)
-    local r = Game():GetRoom()
-    local p = start + (off or Vector(0, 0))
-    local d = dir:Normalized()
-    local maxd = laser(e) and at(e, 0x4f8, "f32") or 0
-    if maxd <= 0 then maxd = 2000 end
-    local step, cur = 10, p
-    for _ = 1, math.floor(maxd / step) do
-      local nx = cur + d * step
-      if not r:IsPositionInRoom(nx, -(margin or 0)) then break end
-      cur = nx
-    end
-    return cur
+  -- static on PC: EntityLaser.CalculateEndPoint(start, dir, offset, parent, margin); laser:CalculateEndPoint(...) too
+  X.end_point = native(NS .. "12Entity_Laser17CalculateEndPointERKN4KAGE4Math7Vector2ES5_S5_PKNS_6EntityEf", "vVVVpf",
+    "EntityLaser.CalculateEndPoint")
+  function EM.CalculateEndPoint(...)
+    local a = {...}
+    if type(a[1]) == "userdata" and a[1].Type then table.remove(a, 1) end
+    return X.end_point(a[1], a[2], a[3] or Vector(0, 0), a[4] and ptr(a[4]) or nil, a[5] or 0) or a[1]
   end
+  if EntityLaser then rawset(EntityLaser, "CalculateEndPoint", EM.CalculateEndPoint) end
 
   ---------------------------------------------------------------- EntityNPC
   -- ProjectileParams: same layout on Switch as on PC (Entity_NPC::fire_projectiles), 0xa8 bytes
@@ -2647,13 +2838,21 @@ do
       eyes = peek(b, 0x14, "i32"), eye_angle = peek(b, 0x18, "f32"), cross = peek(b, 0x1c, "u8") ~= 0,
       back = peek(b, 0x1d, "u8") ~= 0, side = peek(b, 0x1e, "u8") ~= 0, random = peek(b, 0x20, "i16")})
   end
-  -- PosVel (four floats, returned in s0-s3, which the FFI cannot take): the spread is computed here
+  -- PosVel {Position, Velocity} of tear i (0-based) of a volley: the game's own function, static, with the params as
+  -- the struct above by address
   function EM.GetMultiShotPositionVelocity(e, i, wt, dir, speed, params)
-    local n = params and params:GetNumTears() or 1
-    local spread = params and params:GetSpreadAngle(wt) or 0
-    local ang = (n > 1) and (int(i, 0) - (n - 1) / 2) * spread or 0
-    local v = dir:Rotated(ang):Resized(speed or 1)
-    return {Position = Vector(0, 0), Velocity = v}
+    local f = sym(EP .. "28GetMultiShotPositionVelocityEiNS_11eWeaponTypeEN4KAGE4Math7Vector2EfNS_6Weapon15MultiShotParamsE")
+    if type(wt) ~= "number" or not dir then return nil end
+    params = params or EM.GetMultiShotParams(e, wt)
+    if not f then C.missing("EntityPlayer.GetMultiShotPositionVelocity") return {Position = Vector(0, 0), Velocity = dir:Resized(speed or 1)} end
+    local u, b = C.unbox(params), C.buf(0x24)
+    poke(b, 0, "u32", (int(u.tears, 1) & 0xffff) | (int(u.lanes, 1) & 0xffff) << 16)
+    for k = 1, 4 do poke(b, 4 * k, "f32", u.spread[k]) end
+    poke(b, 0x14, "i32", math.max(int(u.eyes, 1), 1)); poke(b, 0x18, "f32", u.eye_angle)
+    poke(b, 0x1c, "u8", u.cross and 1 or 0); poke(b, 0x1d, "u8", u.back and 1 or 0); poke(b, 0x1e, "u8", u.side and 1 or 0)
+    poke(b, 0x20, "u32", int(u.random, 0) & 0xffff)
+    local pos, vel = call(f, "Wiivfp", int(i, 0), int(wt, 1), dir, speed or 1, b)
+    return {Position = pos, Velocity = vel}
   end
   -- Entity_Player::TakeDamage: damage cooldown +0x1734, last source EntityRef +0x1a70, last flags u64 +0x1aa0,
   -- damage taken +0x1aa8 (run) / +0x1aac
@@ -2701,7 +2900,7 @@ do
   X.queue = native(EP .. "9QueueItemEPKNS_10ItemConfig4ItemEihi", "_ppiii", "EntityPlayer.QueueItem")
   function EM.QueueItem(e, item, charge, touched, golden, vardata)
     local p = item and rawget(item, "_p")
-    if pl(e) and p then X.queue(ptr(e), p, int(charge, 0), touched and 1 or 0, int(vardata, 0)) end
+    if pl(e) and p then X.queue(ptr(e), p, int(charge, 0), (touched and 1 or 0) + (golden and 2 or 0), int(vardata, 0)) end
   end
   X.anim_anm = native(EP .. "13AnimatePickupERKNS_4ANM2EbPKc", "_ppbs", "EntityPlayer.AnimatePickup")
   function EM.AnimatePickup(e, spr, hide_shadow, anim)
@@ -2736,44 +2935,29 @@ do
   end
   X.swap = native(EP .. "16swap_active_itemEv", "_p", "EntityPlayer.SwapActiveItems")
   function EM.SwapActiveItems(e) if pl(e) then X.swap(ptr(e)) end end
-  function EM.SetBloodCharge(e, n) e:AddBloodCharge(int(n, 0) - e:GetBloodCharge()) end
-  function EM.SetSoulCharge(e, n) e:AddSoulCharge(int(n, 0) - e:GetSoulCharge()) end
+  -- PC 0x6c4ae0 / 0x6c4ad0 store the number as it is
+  function EM.SetBloodCharge(e, n) if pl(e) then put(e, O.Player_BloodCharge, "i32", int(n, 0)) end end
+  function EM.SetSoulCharge(e, n) if pl(e) then put(e, O.Player_SoulCharge, "i32", int(n, 0)) end end
   function EM.HasFullHeartsAndSoulHearts(e)
     return e:HasFullHearts() and e:GetEffectiveMaxHearts() + e:GetSoulHearts() + e:GetBoneHearts() * 2 >= e:GetHeartLimit()
   end
-  function EM.AreOpposingShootDirectionsPressed(e)
-    local c = e.ControllerIndex
-    local function p(a) return Input.IsActionPressed(a, c) end
-    return (p(ButtonAction.ACTION_SHOOTLEFT) and p(ButtonAction.ACTION_SHOOTRIGHT))
-      or (p(ButtonAction.ACTION_SHOOTUP) and p(ButtonAction.ACTION_SHOOTDOWN))
-  end
   function EM.GetShootingJoystick(e) return e:GetShootingInput() end
   function EM.GetMovementJoystick(e) return e:GetMovementInput() end
-  function EM.GetRecentMovementVector(e) return e:GetMovementVector() end
-  function EM.GetVelocityBeforeUpdate(e) return e.Velocity end
-  function EM.GetSmoothBodyRotation(e) return 0 end
-  function EM.GetLastDirection(e)
-    local v = e:GetMovementInput()
-    if v:Length() > 0.1 then return v:Normalized() end
-    return Vector(0, 1)
+  -- the player's fields PC's getters return, found by the same stores in the same functions: action triggers PC +0x12c8
+  -- -> +0x16f0 (control_bombs, Update), blue flies / spiders +0x12bc / +0x12c0 -> +0x16e4 / +0x16e8 (AddBlackHearts,
+  -- ThrowBlueSpider), the range modifier +0x1474 -> +0x1914 (AddCollectible, EvaluateItems), head / body colour
+  -- +0x17b4 / +0x17b8 -> +0x1d0c / +0x1d10 (rebuild_costume_map: the costume's skin colour, -1 none), Modeling Clay's
+  -- item +0x1eb0 -> +0x2730 (HasCollectible)
+  for name, o in pairs({GetLastActionTriggers = 0x16f0, GetNumBlueFlies = 0x16e4, GetNumBlueSpiders = 0x16e8,
+      GetTearRangeModifier = 0x1914, GetHeadColor = 0x1d0c, GetBodyColor = 0x1d10, GetModelingClayEffect = 0x2730}) do
+    EM[name] = function(e) return pl(e) and at(e, o, "i32") or 0 end
   end
-  function EM.GetLastActionTriggers(e) return 0 end
-  function EM.GetModelingClayEffect(e) return 0 end
-  function EM.GetTractorBeam(e) return nil end
-  function EM.IsP2Appearing(e) return false end
-  function EM.GetTearRangeModifier(e) return 0 end
+  -- Tractor Beam's effect: PC +0x1378 -> +0x17d8 (clear_references lets go of the player's entities in the same order)
+  function EM.GetTractorBeam(e) return pl(e) and C.entity(at(e, 0x17d8, "p")) or nil end
+  -- PC 0x638fe0: a co-op baby (variant 1) still in its first invincible frames
+  function EM.IsP2Appearing(e) return pl(e) and e.Variant == 1 and at(e, 0x1734, "i32") > 0 end
   function EM.SetTargetTrapDoor(e, grid) end
   function EM.AddControlsCooldown(e, n) e.ControlsCooldown = (e.ControlsCooldown or 0) + int(n, 0) end
-  function EM.GetNumBlueFlies(e)
-    local n = 0
-    for _, f in ipairs(Isaac.FindByType(3, 43)) do local x = f:ToFamiliar(); if x and x.Player and GetPtrHash(x.Player) == GetPtrHash(e) then n = n + 1 end end
-    return n
-  end
-  function EM.GetNumBlueSpiders(e)
-    local n = 0
-    for _, f in ipairs(Isaac.FindByType(3, 73)) do local x = f:ToFamiliar(); if x and x.Player and GetPtrHash(x.Player) == GetPtrHash(e) then n = n + 1 end end
-    return n
-  end
   -- extra animations: playing u8 +0x1710 (Entity_Player::PlayExtraAnimation / IsExtraAnimationFinished)
   X.anim_queue = {}
   function EM.StopExtraAnimation(e)
@@ -2800,9 +2984,9 @@ end
 field("SpriteOffset", 0x50 + 0xd4, "vec")
 field("SpriteRotation", 0x50 + 0xe4, "f32")
 field("FlipX", 0x50 + 0x140, "b")
-function EM.HasTearFlags(e, f)
+function EM.HasTearFlags(e, f)  -- any of them, as PC's main.lua (TEAR_NORMAL, no flag at all: false)
   local t = EG.TearFlags(e)
-  return t ~= nil and (t & f) == bs(halves(f))
+  return t ~= nil and (t & f) ~= bs(0, 0)
 end
 function EM.AddTearFlags(e, f) local t = EG.TearFlags(e); if t then ES.TearFlags(e, t | f) end end
 function EM.ClearTearFlags(e, f) local t = EG.TearFlags(e); if t then ES.TearFlags(e, t & ~bs(halves(f))) end end
@@ -2923,17 +3107,18 @@ function level:AddCurse(curse, show) add_curse(gp(), curse, show or false) end
 
 -- doors: Room+0xe30 holds GridEntity_Door* per DoorSlot, Room+0xe70 their grid indexes (Room::RemoveDoor)
 function room:GetDoor(slot)
-  if slot < 0 or slot > 7 then return nil end
+  slot = index(slot, 8)
+  if not slot then return nil end
   local i = peek(roomp(), 0xe70 + 4 * slot, "i32")
   if not peek(roomp(), 0xe30 + 8 * slot, "p") or not i or i < 0 then return nil end
   return self:GetGridEntity(i)
 end
 function grid_mt:ToDoor() return self:GetType() == GridEntityType.GRID_DOOR and self or nil end
 function grid_mt:IsOpen() return peek(rawget(self, "_p"), 0x10, "i32") == 2 end  -- DoorState.STATE_OPEN
--- locked: a locked variant (GridEntity_Door::SetLocked writes DOOR_LOCKED / DOOR_UNLOCKED) not yet open (inferred)
+-- PC 0x427640: the variant alone, 1..5 (DOOR_LOCKED .. DOOR_LOCKED_KEYFAMILIAR), whatever the state
 function grid_mt:IsLocked()
   local v = peek(rawget(self, "_p"), 0xc, "i32") or 0
-  return v >= 1 and v <= 6 and peek(rawget(self, "_p"), 0x10, "i32") ~= 2
+  return v >= 1 and v <= 5
 end
 -- GridEntity_Door fields (GridEntity_Door::InitSubclass / SetRoomTypes / SetDirection, Room::make_door; PC order):
 -- Slot +0x1a0, CurrentRoomType +0x1a4, TargetRoomType +0x1a8, Direction +0x1ac, TargetRoomIndex +0x30c,
@@ -2983,7 +3168,10 @@ do
 end
 
 local is_flying = native(NSK .. "6Entity8IsFlyingEv", "bp", "Entity.IsFlying", false)
-EM.IsFlying = function(e) return is_flying(ptr(e)) end
+EM.IsFlying = function(e)
+  if e.Type == 8 then return peek(ptr(e), 0x454, "u8") ~= 0 end  -- EntityKnife:IsFlying: thrown (PC 0x5ef380 +0x3b4)
+  return is_flying(ptr(e))
+end
 EM.SetShootingCooldown = pnative(EP .. "19SetShootingCooldownEi", "_pi", "SetShootingCooldown")
 EM.PlayExtraAnimation = pnative(EP .. "18PlayExtraAnimationEPKc", "_ps", "PlayExtraAnimation")
 EM.IsExtraAnimationFinished = pnative(EPK .. "24IsExtraAnimationFinishedEv", "bp", "IsExtraAnimationFinished", true)
@@ -3063,8 +3251,65 @@ do  -- the main chunk is at Lua's 200-locals limit
     end
   end
 end
-function Isaac.GetEntityVariantByName(name) local d = mod_entities[name]; return d and d.Variant or -1 end
-function Isaac.GetEntityTypeByName(name) local d = mod_entities[name]; return d and d.Type or 0 end
+-- PC (isaac-ng.exe 1.7.9b 0x80bc80 type, 0x80bd10 variant) walks the whole EntityConfig map in key order and answers
+-- the first entity of that name, vanilla ones too (Isaac.GetEntityTypeByName("Gaper") = 10). The Switch keeps the
+-- same map (EntityConfig::GetEntity 0x68684: libc++ std::map at EntityConfig+0, begin node +0, end node +8;
+-- node: left +0, right +8, parent +0x10, key u32 +0x20 = type << 20 | variant << 8 | subtype, Entity +0x28,
+-- name std::string +0x10 of the Entity). Some vanilla names are string keys there ("#..."), PC has English:
+-- the English display name (EntityConfig::Entity::GetDisplayName) matches as well.
+do
+  local engine_entity_by_name
+  local ent_display = native(NSK .. "12EntityConfig6Entity14GetDisplayNameEN4KAGE9eLanguageE", "Spi", "Isaac.GetEntityTypeByName", "")
+  local names, names_size = nil, -1
+  local function build(ec)
+    local t, n = {}, 0
+    local node, last = peek(ec, 0, "p"), offset(ec, 8)
+    while node and node ~= last and n < 20000 do
+      n = n + 1
+      local key = peek(node, 0x20, "u32")
+      local e = offset(node, 0x28)
+      local raw = peek(e, 0x10, "str") or ""
+      if raw ~= "" and not t[raw] then t[raw] = key end
+      if raw:sub(1, 1) == "#" then
+        local en = ent_display(e, 0)
+        if en and en ~= "" and not t[en] then t[en] = key end
+      end
+      -- in-order successor
+      local r = peek(node, 8, "p")
+      if r then
+        node = r
+        local l = peek(node, 0, "p")
+        while l do node = l; l = peek(node, 0, "p") end
+      else
+        local p = peek(node, 0x10, "p")
+        while p and peek(p, 0, "p") ~= node do node = p; p = peek(node, 0x10, "p") end
+        node = p
+      end
+    end
+    return t
+  end
+  function engine_entity_by_name(name)
+    local m = C.managerptr()
+    if type(name) ~= "string" or not m then return nil end
+    local ec = offset(m, O.Manager_EntityConfig)
+    local size = peek(ec, 0x10, "i64") or 0
+    if size == 0 then return nil end
+    if size ~= names_size then names, names_size = build(ec), size end  -- mods' entities come in later
+    return names[name]
+  end
+function Isaac.GetEntityVariantByName(name)
+  local d = mod_entities[name]
+  if d then return d.Variant end
+  local key = engine_entity_by_name(name)
+  return key and (key >> 8) & 0xfff or -1
+end
+function Isaac.GetEntityTypeByName(name)
+  local d = mod_entities[name]
+  if d then return d.Type end
+  local key = engine_entity_by_name(name)
+  return key and key >> 20 or 0
+end
+end
 
 local lua_ents = {}      -- spawned, in spawn order
 local lent_methods = {}
@@ -3160,7 +3405,10 @@ local function lent_hooks()
       if not f._removed then
         local p = f._Parent
         if f._follow and p then
-          if p:Exists() then f.Position = p.Position else f._removed = true end
+          -- Entity_Effect::Update 0x85b10: with its parent gone an effect stops where it is and lives on (Animated
+          -- Items then moves the animation of an item from a shop or a deal over the player's head)
+          if p:Exists() then f.Position = p.Position
+          else f._follow, f._Parent, f.Velocity = false, nil, Vector(0, 0) end
         else
           f.Position = f.Position + f.Velocity
         end
@@ -3203,23 +3451,6 @@ do
     return inflicted
   end
 end
--- MC_GET_SHADER_PARAMS: Switch has no mod shaders, but PC mods also use it to draw over the HUD (PC calls
--- it for every shader of content/shaders.xml each frame, after POST_RENDER). Run the same way, with the
--- shader names the mods declare; the parameters a callback returns are dropped.
-local shader_names = {}
-content_loaders[#content_loaders + 1] = function(dir)
-  for _, sub in ipairs({"content/", "content-dlc3/"}) do
-    local xml = C.readfile(dir .. sub .. "shaders.xml")
-    for name in (xml or ""):gmatch("<shader%s+name%s*=%s*\"([^\"]*)\"") do
-      if not shader_names[name] then shader_names[name] = true; shader_names[#shader_names + 1] = name end
-    end
-  end
-end
-Isaac.AddPriorityCallback(internal_mod, ModCallbacks.MC_POST_RENDER, 9000, function()
-  if not HasCallbacks(ModCallbacks.MC_GET_SHADER_PARAMS) then return end
-  if #shader_names == 0 then Run(ModCallbacks.MC_GET_SHADER_PARAMS, nil, "") end
-  for _, name in ipairs(shader_names) do Run(ModCallbacks.MC_GET_SHADER_PARAMS, nil, name) end
-end)
 local next_lent_index = 100000
 local function spawn_lua_entity(def, subtype, pos, vel, spawner)
   lent_hooks()
@@ -3270,6 +3501,8 @@ do
     local s = scale_at[t]
     if s then return s[1], s[2] end
   end
+  for t, s in pairs(scale_at) do C.ent_last("Scale", t, s[1], "f32") end
+  C.ent_last("Scale", "npc", 0xcc4, "f32")
   EG.Scale = function(e)
     local off = scale_of(e)
     if off then return peek(ptr(e), off, "f32") end
@@ -3347,15 +3580,13 @@ do
     local cls = {__type = name, __newindex = old.__newindex}
     for k, v in pairs(obj) do if type(v) == "function" then cls[k] = v end end
     for k in pairs(cls) do if obj[k] == cls[k] then rawset(obj, k, nil) end end
-    local oi = old.__index
-    cls.__index = function(self, k)
-      local v = rawget(cls, k)
-      if v ~= nil then return v end
-      if type(oi) == "function" then return oi(self, k) elseif oi then return oi[k] end
-    end
+    cls.__index = C.class_index(cls, old.__index)  -- in C: every method call on Level and Room
     setmetatable(obj, cls)
-    _G[name] = setmetatable({}, {__class = cls, __index = function(_, k)
-      return function(o, ...) return o[k](o, ...) end
+    _G[name] = setmetatable({}, {__class = cls, __index = function(t, k)
+      return function(o, ...)
+        if rawequal(o, t) then error("bad argument #1 to '" .. tostring(k) .. "' (" .. name .. " expected, got table)", 2) end
+        return o[k](o, ...)
+      end
     end})
   end
   classify(level, "Level")
@@ -3529,6 +3760,8 @@ end
     bomb_fx(g(), pos, dmg or 0, l, h, X.colormod(color), eptr(source), mult or 1, line ~= false, int(df, EXPLOSION),
       dsrc == true)
   end
+  -- PC 0x80bb60: Isaac.Explode(pos, source, damage) = BombExplosionEffects without tear flags, radius x1, line check
+  function Isaac.Explode(pos, source, dmg) game:BombExplosionEffects(pos, dmg, nil, nil, source, 1, true, false, EXPLOSION) end
   local bomb_tf = native(G .. "19BombTearflagEffectsERKN4KAGE4Math7Vector2EfNS_11bitset128_tEPNS_6EntityEf", "_pVfiipf",
     "Game.BombTearflagEffects")
   function game:BombTearflagEffects(pos, radius, tf, source, mult)
@@ -3779,7 +4012,21 @@ end)()
       if set then return set(e, v) end
     end
   end
-  extend("ParentOffset", "vec", {[1000] = 0x460})
+  -- tear: CanTriggerStreakEnd PC +0x738 -> +0x8e0, PosDisplacement +0x73c -> +0x8e4, ParentOffset +0x744 -> +0x8ec
+  -- (after three ANM2s; Entity_Tear constructor, Init, handle_collision)
+  extend("ParentOffset", "vec", {[1000] = 0x460, [2] = 0x8ec})
+  extend("CanTriggerStreakEnd", "b", {[2] = 0x8e0})
+  extend("PosDisplacement", "vec", {[2] = 0x8e4})
+  -- player: FriendBallEnemy PC +0x1830 -> +0x1d88 (Type, Variant, SubType: Entity_Player::control_shooting)
+  EG.FriendBallEnemy = function(e)
+    if e.Type ~= 1 then return nil end
+    local p = ptr(e)
+    return {Type = peek(p, 0x1d88, "i32"), Variant = peek(p, 0x1d8c, "i32"), SubType = peek(p, 0x1d90, "i32")}
+  end
+  ES.FriendBallEnemy = function(e, v)
+    if e.Type ~= 1 or type(v) ~= "table" then return end
+    for i, k in ipairs({"Type", "Variant", "SubType"}) do poke(ptr(e), 0x1d84 + 4 * i, "i32", math.tointeger(v[k]) or 0) end
+  end
   extend("Rotation", "f32", {[1000] = 0x46c, [8] = 0x428})
   extend("Scale", "f32", {[1000] = 0x470, [8] = 0x420, [9] = 0x410})
   extend("MaxDistance", "f32", {[8] = 0x44c})
@@ -3791,11 +4038,11 @@ end)()
     GreedModeWave = {0x21588, "i32"}}
   local mt = getmetatable(level)
   local idx, nidx = mt.__index, mt.__newindex
-  mt.__index = function(t, k)
+  mt.__index = C.class_index(mt, function(t, k)  -- (a method, first and in C)
     local f = LV[k]
     if f then return peek(gp(), f[1], f[2]) end
     return idx(t, k)
-  end
+  end)
   mt.__newindex = function(t, k, v)
     local f = LV[k]
     if f then return poke(gp(), f[1], f[2], v) end
@@ -3806,16 +4053,23 @@ end)()
 -- reach them for getmetatable(X).__class or by mistake (Samael: GridEntity.GRID_WALL, nil on PC too).
 -- A key gives a forwarder only when it is a method of that class here, anything else reads as nil.
 do
+  local globals = setmetatable({}, {__mode = "k"})
   local function class_global(name, methods, inst)
     if rawget(_G, name) ~= nil then return end
     local cls = inst or {__type = name}  -- inst: the instances' own metatable, as PC's __class
     _G[name] = setmetatable({}, {__class = cls, __index = function(t, k)
       if methods and type(rawget(methods, k)) == "function" then
-        local f = function(o, ...) return o[k](o, ...) end
+        local f = function(o, ...)
+          if o == nil or globals[o] then  -- (the class itself: would forward to this function for ever)
+            error("bad argument #1 to '" .. k .. "' (" .. name .. " expected, got " .. type(o) .. ")", 2)
+          end
+          return o[k](o, ...)
+        end
         rawset(t, k, f)
         return f
       end
     end})
+    globals[_G[name]] = true
   end
   for _, n in ipairs({"GridEntity", "GridEntityDoor", "GridEntityPit", "GridEntityPoop", "GridEntityPressurePlate",
                       "GridEntityRock", "GridEntitySpikes", "GridEntityTNT"}) do
@@ -3847,3 +4101,43 @@ function _isaaclua_menu_item(anim, x, y)
   m:Render(Vector(x, y))
   return true
 end
+-- Without REP+ the main menu is laid out as REP+'s (Egor 2026-12-21: the MODS row looked crooked): DAILY RUN in
+-- the list and a MODS paper on the right that X opens, all from the game's own art (isaaclua_menu.anm2 anims
+-- "ModsPaper": the daily paper of SeedWidget.png with the letters of ModsMenu.png's MODS heading set one by one where
+-- REP+ has them (the heading as one piece hung over the paper's edge with its underline, HW 2026-12-22), as SeedWidget.png
+-- has no MODS of its own (HW); "Daily": Menu_DailyRun.png's DAILY RUN). HW 2026-12-21: X opens the Mods menu. main.c
+-- runs its REP+ menu branch while _isaaclua_mods_widget draws; repplus.lua's versions call these when REP+ is off.
+;(function()
+  local sprs = {}
+  local function spr(anim)
+    local m = sprs[anim]
+    if type(m) == "number" then
+      if m > 0 then sprs[anim] = m - 1 return nil end
+      m = nil
+    end
+    if m == nil then
+      m = Sprite()
+      m:Load("gfx/ui/main menu/isaaclua_menu.anm2", true)
+      if not m:IsLoaded() then m = 120 else m:Play(anim, true) end
+      sprs[anim] = m
+    end
+    return type(m) ~= "number" and m or nil
+  end
+  function _isaaclua_mods_widget(x, y)
+    local m = spr(rawget(_G, "MODS_PAPER_ANIM") or "ModsPaper")
+    if not m then return false end
+    local dx = rawget(_G, "MODS_WIDGET_DX") or -30  -- REP+ places it for a 480 wide screen
+    m:Render(Vector(x + dx, y))
+    return true, 364 + dx, 166
+  end
+  function _isaaclua_daily_item(x, y, open)
+    local m = spr("Daily")
+    if not m then return false end
+    local t = rawget(_G, "DAILY_ITEM") or {-4, 8, 0.92, -4}  -- as repplus.lua's (tuned on HW)
+    m.Color = open and Color(1, 1, 1, 1) or Color(1, 1, 1, 0.4)
+    m.Scale = Vector(t[3], t[3])
+    m.Rotation = t[4]
+    m:Render(Vector(x + t[1], y + t[2]))
+    return true
+  end
+end)()

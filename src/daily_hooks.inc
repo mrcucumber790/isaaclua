@@ -13,7 +13,10 @@
  *    LbUploadCallback(true, true) (fade out and StartDailyChallengeGame, as after a real upload).
  *    The callbacks would be overwritten if called inside the game's call (Update stores state 1 right after it).
  *  - any other leaderboard request while faking (the leaderboard page) fails without touching the network.
- * Online nothing changes. Scores are not sent and the one-attempt-per-day check is not done offline. */
+ * Online nothing changes. Scores are not sent and the one-attempt-per-day check is not done offline.
+ *
+ * While the isaac-repplus mod is on the daily is Repentance+'s (repplus_daily.inc): that one is played as if there were no
+ * connection even when there is one, its result must not get onto the Switch leaderboard. */
 
 typedef bool (*DcGetLbFn)(void *, const char *, int, void *, void *);
 typedef void (*DcUploadFn)(void *, void *, int, u8 *, void *, void *);
@@ -30,6 +33,8 @@ static bool s_dc_faking;
 static u8 s_dc_real[3];
 static void *s_dc_pending_find, *s_dc_pending_upload;
 
+static bool rd_on(void);  // repplus_daily.inc
+
 static bool dc_real_online(void) {
     if (!s_dc_net) return true;
     return s_dc_faking ? (s_dc_real[0] && s_dc_real[1]) : (s_dc_net[1] && s_dc_net[2]);
@@ -43,7 +48,7 @@ static long dc_hk_server_time(void) {
 }
 
 static bool dc_hk_get_lb(void *lm, const char *name, int sort, void *cb, void *ud) {
-    if (!s_dc_faking) return s_dc_get_lb(lm, name, sort, cb, ud);
+    if (!s_dc_faking) return !rd_on() && s_dc_get_lb(lm, name, sort, cb, ud);
     if (cb == s_dc_find_cb && s_dc_score_cb) {
         s_dc_pending_find = ud;
         return true;
@@ -53,14 +58,14 @@ static bool dc_hk_get_lb(void *lm, const char *name, int sort, void *cb, void *u
 
 static void dc_hk_upload(void *lm, void *data, int score, u8 *extra, void *cb, void *ud) {
     if (!s_dc_faking) {
-        s_dc_upload(lm, data, score, extra, cb, ud);
+        if (!rd_on()) s_dc_upload(lm, data, score, extra, cb, ud);
         return;
     }
     if (cb == s_dc_upload_cb && s_dc_upload_done) s_dc_pending_upload = ud;
 }
 
 static void dc_hk_update(void *menu) {
-    if (!s_dc_net || dc_real_online()) {
+    if (!s_dc_net || (dc_real_online() && !rd_on())) {
         s_dc_update(menu);
         return;
     }
